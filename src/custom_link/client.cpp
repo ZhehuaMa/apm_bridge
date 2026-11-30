@@ -1,4 +1,5 @@
 #include "custom_link/client.h"
+#include "custom_link/frame_time.h"
 
 #include <algorithm>
 #include <chrono>
@@ -41,7 +42,7 @@ namespace custom_link
             return refUs + static_cast<int64_t>(static_cast<int32_t>(fc32 - static_cast<uint32_t>(refUs)));
         }
 
-        /// 所有遥测 payload 均以 u32 ts_us 开头。
+        /// 遥测 payload 开头的 u32 ts_us（只对 payloadStartsWithFcTime 的帧有意义）。
         uint32_t extractTs(const protocol::Frame &frame)
         {
             if (frame.len < 4)
@@ -365,10 +366,15 @@ namespace custom_link
             return;
         }
 
-        // 遥测帧：ts_us 换算到主机墙钟后上抛；模型未就绪时退化为到达时刻
+        // 遥测帧：ts_us 换算到主机墙钟后上抛；模型未就绪时退化为到达时刻。
+        // 只对载荷以飞控 ts_us 开头的帧做（见 frame_time.h）：0x13 电机帧、0x15 CLI 响应开头
+        // 是别的数据，当成时间戳会换算出任意时刻，并触发"时间线大幅回退 = FC 重启"的检测，
+        // 让对时模型在 SITL 打开 motors_stream 时被每一帧 0x13 重置。
         int64_t hostUs = static_cast<int64_t>(wallClockUs());
-        const uint32_t fcTs = extractTs(frame);
+        uint32_t fcTs = 0;
+        if (payloadStartsWithFcTime(frame.msgId))
         {
+            fcTs = extractTs(frame);
             std::lock_guard<std::mutex> lk(sync_mtx_);
             if (sync_.valid)
             {

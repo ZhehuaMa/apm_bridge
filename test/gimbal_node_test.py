@@ -27,11 +27,15 @@ from sitl_odometry_test import encode, shutdown
 @pytest.mark.parametrize("airsim_preview", [False, True])
 def test_rc_pulse_starts_and_stops_mission_only(tmp_path, monkeypatch, airsim_preview):
     """AUX4 pulse semantics: a >=0.5 s hold publishes MISSION when vision is
-    locked and no mission runs, DISMISS while a mission runs (interception is
-    cancelled, the tracker keeps running), and nothing without a lock - the
-    tracker start/stop stays with the arm edges. MISSION/DISMISS also drive
-    the OFFBOARD/MANUAL custom-link request (log-verified linkage). AirSim adds
-    disarmed preview: ON only, never MISSION, even with a lock."""
+    locked (or was locked within the last second: TRACKING_HOLDOVER_S covers
+    the tracker's lost -> re-initialize gap) and no mission runs, DISMISS while
+    a mission runs (interception is cancelled, the tracker keeps running), and
+    nothing without a lock - the tracker start/stop stays with the arm edges. A
+    refused pulse is not consumed: it is re-attempted every 0.5 s while the
+    channel stays high (both since 2026-11-09, "MISSION trigger no longer lost
+    to tracker re-init gaps"). MISSION/DISMISS also drive the OFFBOARD/MANUAL
+    custom-link request (log-verified linkage). AirSim adds disarmed preview:
+    ON only, never MISSION, even with a lock."""
     monkeypatch.setenv("ROS_DOMAIN_ID", str(160 + os.getpid() % 60))
     binary = Path(os.environ.get("APM_BRIDGE_TEST_BINARY",
                   Path(__file__).resolve().parents[3] / "build/apm_bridge/custom_link_bridge_node"))
@@ -130,26 +134,33 @@ def test_rc_pulse_starts_and_stops_mission_only(tmp_path, monkeypatch, airsim_pr
                 armed = True
                 rc_trigger = 1000
                 wait_for(lambda: triggers == ["ON", "ON", "ON"])  # Real arm edge.
+                # Vision-lock holdover: armed and idle, a pulse right after the lock
+                # drops still starts a MISSION (the tracker's lost -> re-initialize
+                # gap is 0.3-0.7 s; TRACKING_HOLDOVER_S is 1.0 s).
                 locked = False
-                pump(.2)
+                rc_trigger = 2000
+                wait_for(lambda: triggers == ["ON", "ON", "ON", "MISSION"])
+                assert "requesting custom-link OFFBOARD" in log_path.read_text()
+                rc_trigger = 1000
+                pump(1.5)  # release the latch; let the holdover since the last lock expire
                 triggers.clear()
-            # No lock: the pulse is ignored (tracker on/off is the arm edge's job).
+            # No lock (and none within the last second): the pulse is refused (tracker
+            # on/off is the arm edge's job), and the refusal does not consume it.
             rc_trigger = 2000
             pump(.9)
             assert triggers == []
             assert "Trigger pulse ignored" in log_path.read_text()
-            # Locked and idle: the pulse starts a MISSION and requests OFFBOARD.
+            # The lock returning during the same sustained pulse: re-attempted every
+            # 0.5 s, so the MISSION follows without a new pulse, and requests OFFBOARD.
             locked = True
-            rc_trigger = 1000
-            pump(.3)  # release below 1100 us resets the one-shot latch
-            rc_trigger = 2000
             wait_for(lambda: triggers == ["MISSION"])
             assert "requesting custom-link OFFBOARD" in log_path.read_text()
             # The medium frames carry rssi 87; it must flow through to RCIn.
             assert rc_in and rc_in[-1] == 87, f"rc_in rssi={rc_in[-3:]}"
 
-            # Mission running: the pulse dismisses it and requests MANUAL
-            # (OFF and DISMISS share the bridge's release handling).
+            # Mission running: a NEW pulse (the release below 1100 us resets the
+            # one-shot latch) dismisses it and requests MANUAL (OFF and DISMISS
+            # share the bridge's release handling).
             mission = True
             rc_trigger = 1000
             pump(.3)

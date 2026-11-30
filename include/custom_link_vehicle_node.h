@@ -9,9 +9,11 @@
 #include <std_msgs/msg/float64.hpp>
 #include <std_msgs/msg/string.hpp>
 #include <geometry_msgs/msg/twist_stamped.hpp>
+#include <geometry_msgs/msg/vector3_stamped.hpp>
 #include "quadrotor_msgs/msg/control_command.hpp"
 #include "quadrotor_msgs/msg/low_level_feedback.hpp"
 #include "quadrotor_msgs/srv/cli_command.hpp"
+#include "telemetry_stamp_guard.h"
 #include <mavros_msgs/msg/extended_state.hpp>
 #include <mavros_msgs/msg/gpsraw.hpp>
 #include <mavros_msgs/msg/rc_in.hpp>
@@ -90,6 +92,7 @@ namespace custom_link_bridge
 
         // ---- ROS 接口 ----
         rclcpp::Publisher<sensor_msgs::msg::Imu>::SharedPtr imu_pub;
+        rclcpp::Publisher<geometry_msgs::msg::Vector3Stamped>::SharedPtr attitude_inc_pub; // 0x17, simulator only
         rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_pub;
         rclcpp::Publisher<mavros_msgs::msg::RCIn>::SharedPtr rc_in_pub;
         rclcpp::Publisher<mavros_msgs::msg::State>::SharedPtr state_pub;
@@ -192,6 +195,10 @@ namespace custom_link_bridge
         bool visionLockHoldover() const;
 
         // ---- 链路回调 (读取线程上下文) ----
+        // 遥测时间戳单调性保护: 对时模型重拟合/重锁定造成的 hostUs 回退 (本地时钟未跳变)
+        // 丢弃该帧; 本地时钟真的被改动则重新基线。只在读取线程使用。
+        apm_bridge::TelemetryStampGuard telemetry_stamps_;
+        std::atomic<uint64_t> telemetry_dropped{0};
         void handleFast(const custom_link::protocol::PayloadFast &p, int64_t hostUs);
         void handleMedium(const custom_link::protocol::PayloadMedium &p, int64_t hostUs);
         void handleSlow(const custom_link::protocol::PayloadSlow &p, int64_t hostUs);

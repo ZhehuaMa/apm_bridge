@@ -48,6 +48,11 @@ custom_link_bridge:
       link_port: 5764 # AirSim connects here; only this node connects to FC 5763.
       camera_name: "0"
       gimbal_enabled: true
+      # MISSION/HORIZON give the simulator the camera's WORLD orientation, straight into the
+      # camera's gimbal plant (AirSim settings.json: Gimbal.ServoTimeConstant), instead of a pose
+      # relative to an airframe pose read a few ms earlier (2026-11-27). Needs a simulator plugin
+      # with RPC simSetCameraOrientationWorld; off = the old relative poses.
+      world_orientation_commands: true
     link:
       transport: "tcp"
       tcp_host: "127.0.0.1"

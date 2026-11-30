@@ -31,6 +31,7 @@ namespace custom_link
             MSG_FC_ODOMETRY = 0x14,    // 100 Hz GPS-valid ARM-relative ENU odometry
             MSG_FC_CLI = 0x15,         // CLI 设置读写响应（分块）
             MSG_FC_ESC_TELEMETRY = 0x16, // 100 Hz 双向 DShot ESC eRPM（每电机）
+            MSG_FC_ATTITUDE_INC = 0x17,   // 仅仿真器: 插进飞控姿态解的姿态增量（带所属姿态时刻）
             MSG_HOST_CONTROL = 0x20,   // host -> FC control setpoints
             MSG_HOST_CLI = 0x24,       // host -> FC CLI 设置读写请求
             MSG_HOST_TIMESYNC = 0x30,  // host -> FC time sync request (u64 T1)
@@ -48,6 +49,12 @@ namespace custom_link
                                        // 参考旋转），可直通发布为 Imu orientation；
                                        // ±90° 俯仰（垂直发射/过顶）连续无奇异性。
                                        // 水平朝北 = (11585,0,0,11585)
+        };
+        // 仅仿真器会话（有 0x21 注入）时 0x10 帧多 4 字节尾巴: 姿态解最近一次更新的 FC micros()。
+        // 本节点只解前缀（Frame::as 要求长度相等, 故 0x10 按前缀解）。
+        struct PayloadFastAttTs
+        {
+            uint32_t att_us;
         };
 
         struct PayloadMedium
@@ -110,6 +117,22 @@ namespace custom_link
             uint8_t count;             // 上报的电机数
             uint8_t valid;             // 位掩码：bit i = 电机 i 有实时转速
             uint16_t rpm[8];           // 每电机机械转速 rpm（固件已按 motor_poles 换算）
+        };
+
+        // 0x17 - 仿真器把机体一步转过一个角度而陀螺没有包含（碰撞 ground lock、运动学锁）时,
+        // 飞控把这一转动插进自己的姿态解, 并用本帧告知主机: 对陀螺做积分的消费者（导引节点的
+        // strapdown）必须把它同样插进自己的积分姿态。它不进 0x10 陀螺。
+        // 转动矢量只在"某一时刻的机体轴"上才有意义, 而帧在途时机体还在转, 所以它是带日期的:
+        // at_us 是它所属的姿态时刻（飞控时钟, 取自它所应答的 0x10 帧尾部 att_us）, inc_cdeg 是
+        // 该时刻机体轴上的转动矢量。消费者按自己的积分步把它插在 at_us 处（attitude ←
+        // attitude * G⁻¹ * inc * G, G 是该时刻之后自己转过的量）, 与消息何时到达无关。
+        // 客户端对每帧都把开头 4 字节当时间戳换算成 hostUs, 所以本消息的 header.stamp 就是
+        // at_us 对应的主机时刻, 落在最近一帧 IMU 的 stamp 之前, 这是对的。
+        struct PayloadAttitudeInc
+        {
+            uint32_t at_us;             // FC 时钟: 该转动所属的姿态时刻（消费者把它插在那里）
+            int16_t inc_cdeg[3];       // 转动矢量, 0.01 deg, 该时刻的 body FLU 轴（与 0x10 gyro 同轴）
+            int16_t reserved;          // 0
         };
 
         struct PayloadTimesyncReq
