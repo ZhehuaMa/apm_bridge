@@ -8,7 +8,7 @@
 #include <std_msgs/msg/float32_multi_array.hpp>
 #include <std_msgs/msg/float64.hpp>
 #include <std_msgs/msg/string.hpp>
-#include <geometry_msgs/msg/twist_stamped.hpp>
+#include <vision_msgs/msg/detection2_d.hpp>
 #include <geometry_msgs/msg/vector3_stamped.hpp>
 #include "quadrotor_msgs/msg/control_command.hpp"
 #include "quadrotor_msgs/msg/low_level_feedback.hpp"
@@ -44,7 +44,9 @@
 #include "quadratic_thrust_model.h"
 #include "ema_filter.h"
 #include "throttle_ramp.h"
+#include "camera_intrinsics.h"
 #include "gimbal_interface.h"
+#include "target_los.h"
 
 namespace custom_link_bridge
 {
@@ -120,7 +122,7 @@ namespace custom_link_bridge
         rclcpp::Subscription<std_msgs::msg::Int8>::SharedPtr tracker_state_sub;
         rclcpp::Subscription<std_msgs::msg::Int8>::SharedPtr radar_state_sub;
         rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr mission_state_sub;
-        rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr target_los_sub;
+        rclcpp::Subscription<vision_msgs::msg::Detection2D>::SharedPtr target_bbox_sub;
         rclcpp::Subscription<std_msgs::msg::Header>::SharedPtr gimbal_trigger_sub;
         rclcpp::TimerBase::SharedPtr gimbal_mode_timer;
 
@@ -161,6 +163,14 @@ namespace custom_link_bridge
         std::atomic_bool gimbal_aim_requested{false}, gimbal_abort_requested{false};
         int64_t last_los_stamp = 0;
         int64_t last_los_clock = 0;
+        // The MISSION gimbal loop's target LOS is derived in this node from the tracker's box
+        // (/fpv/target_bbox): with the camera attitude this node itself publishes on /fpv/gimbal,
+        // the sample nearest to the box's stamp, and the trackers' rate filter (target_los.h).
+        // Declared before `gimbal`: the gimbal's worker thread fills the history.
+        apm_bridge::CameraRotationHistory camera_rotation_history;
+        // Null unless the gimbal tracks a target: built from the camera.* parameters
+        // (camera_intrinsics.h) at start-up.
+        std::unique_ptr<apm_bridge::TargetLosEstimator> target_los_estimator;
 
         rclcpp::TimerBase::SharedPtr diag_timer;
         rclcpp::TimerBase::SharedPtr cmd_push_timer;

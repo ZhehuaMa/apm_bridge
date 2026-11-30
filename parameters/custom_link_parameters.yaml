@@ -94,6 +94,24 @@ custom_link_bridge:
       takeoff_confirm_time: 0.5
       landing_confirm_time: 1.0
 
+    # 相机内参 —— 跟踪器测量目标框所用的图像。参数与规则和 drone_interceptor 完全一致
+    # (config/relative_imm_ukf_params.yaml 的 camera 段), 两处请保持相同。
+    # MISSION 云台环用框中心的像素坐标推目标视线, 需要焦距和主点。
+    # 内参来源 —— 必须且只能有一个有效, 否则节点拒绝启动:
+    #   fov_deg:     水平视场角 (0,180): fx = fy = (width_px/2) / tan(fov/2), 主点在图像中心。
+    #                0.0 = 未设置。
+    #   intrinsics:  9 元素行主序 K 矩阵 [fx 0 cx; 0 fy cy; 0 0 1], 直接使用; 两者都设时
+    #                优先于 fov_deg。倾斜项与末行会被检查但不建模; 不含镜头畸变模型。
+    # 真机取值必须等于 drone_tracker 启动日志的 "Camera Intrinsics: fx= fy= px= py="。
+    # 下面按 balloon_tracker_params.yaml 算出 (MV-IMX265M, 6.0 mm 镜头, 3.45 um 像元,
+    # 1520 -> 960 输出): fx = fy = 6.0 * 1000 / 3.45 * 960 / 1520 = 1098.398, cx = cy = 960 / 2
+    # (等价于 fov_deg = 47.21)。换镜头/分辨率/裁剪时同步改这里和跟踪器参数。
+    camera:
+      width_px: 960
+      height_px: 960
+      fov_deg: 0.0
+      intrinsics: [1098.3981693, 0.0, 480.0, 0.0, 1098.3981693, 480.0, 0.0, 0.0, 1.0]
+
     # 留空使用固定俯仰角的捷联相机；非空使用 XFrobot 串口云台。
     gimbal_port: "/dev/ttyS10"
 
@@ -131,6 +149,9 @@ custom_link_bridge:
       tracking_max_accel: 900.0 # deg/s^2.
       tracking_filter_tau: 0.12 # seconds.
       los_timeout: 0.5 # seconds.
+      # MISSION 的目标视线由本节点从 /fpv/target_bbox 自己算 (不再订阅 /fpv/target_los):
+      # 框用它的时间戳最近的 /fpv/gimbal 样本读取, 内参见顶层 `camera` 段。
+      los_rate_tau: 0.12 # 秒; 视线角速度低通 (跟踪器的 los.rate_filter_tau)。
       # 云台机型: C20S (单轴) / C40D (卧式两轴) / C200T (三轴)，决定参与控制的轴。
       model: "C20S"
       # ---- 机械行程限位 (编码器/关节域, 抬头正; 由图纸实测) ----

@@ -236,6 +236,8 @@ MISSION parameters (same YAML keys on both backends):
 | `gimbal.tracking_filter_tau` | 0.15 | First-order commanded-rate filter, seconds |
 | `gimbal.tracking_rate_feedforward` | 1.0 | Gain on ego-compensated LOS angular-rate feedforward; 0 retains angle feedback only for noisy rendered-camera tracking |
 | `gimbal.los_timeout` | 0.3 | Maximum LOS sample age, including transport delay, seconds |
+| `gimbal.los_rate_tau` | 0.12 | Low-pass on the LOS rates, seconds (the trackers' `los.rate_filter_tau`) |
+| `camera.width_px`, `camera.height_px` | 640, 480 | Size in px of the images the tracker measures its boxes in. drone_interceptor's parameters, see "Camera intrinsics" |
 
 The shared controller converts the spherical LOS derivatives through the
 camera-frame LOS Jacobian before filtering/slew-limiting feedback and feedforward
@@ -365,35 +367,90 @@ even if a lock is already present. It never publishes `MISSION` or requests
 OFFBOARD while disarmed. `gimbal_node_test.py::test_rc_pulse_starts_and_stops_mission_only`
 checks all of this against the real node.
 
-### Target LOS wire contract
+### Target box and line of sight
 
-`/fpv/target_los` uses `geometry_msgs/msg/TwistStamped`:
+MISSION tracking takes its target from `/fpv/target_bbox`
+(`vision_msgs/msg/Detection2D`). A non-empty `header.frame_id` (`camera_frame`)
+with a box means a target and `bbox.center` is its centre in px; an empty
+`frame_id` is the trackers' "no target" detection. `header.stamp` is the time
+of the image. `id = "reanchored"` marks the first box a tracker publishes after
+re-anchoring it on its detector (a YOLO pull-back): the jump is not target
+motion, so the rate filter starts over for that box, which the trackers also do
+for their own `/fpv/target_los`.
 
-| Field | Meaning |
+Since 2026-11-30 the node derives the line of sight from the box itself and no
+longer subscribes to `/fpv/target_los`. It does what the vehicle tracker does
+(`drone_tracker`: `target_los.h`, `rotation_history.h`; the port is
+`include/target_los.h`, golden-tested against the same values):
+
+| Quantity | Meaning |
 | --- | --- |
-| `header.stamp` | Same projection timestamp as the paired `/fpv/target_bbox` |
-| `header.frame_id` | `camera_flu` if valid; empty on loss/invalid input |
-| `twist.linear.y` | LOS pitch, rad, positive down |
-| `twist.linear.z` | LOS yaw, rad, positive left |
-| `twist.angular.y` | Ego-compensated pitch-angle rate, rad/s |
-| `twist.angular.z` | Ego-compensated yaw-angle rate, rad/s |
-| `twist.linear.x`, `twist.angular.x` | Unused, zero |
+| pitch | Of the ray `[1, -(u - cx)/fx, -(v - cy)/fy]` in camera FLU: `atan2(-z, hypot(x, y))`, rad, positive down |
+| yaw | `atan2(y, x)` of the same ray, rad, positive left |
+| pitch / yaw rate | Angle derivatives of the ray carried from the previous box into the current camera frame, low-passed with `gimbal.los_rate_tau`, rad/s |
 
-These are spherical **LOS angle derivatives**, not an IMU angular-velocity
-vector or translational velocity. Tracker removes camera/airframe **rotational**
-ego-motion by rotating the previous ray into the current camera frame before
-differentiating; vehicle translation remains part of relative target motion
-(range would be needed to remove it). Rate history is re-expressed in the new
-camera frame before filtering. The first observation, a KF reinitialization,
-or a gap over 0.3 s restarts the rate estimate at zero.
+The camera attitude of a box is the `/fpv/gimbal` sample **nearest to the box's
+stamp**, taken from what this node itself publishes. That is the vehicle
+tracker's derivation, where no capture-time pose exists either; the simulator
+tracker used to publish a LOS computed from the image's true capture pose, a
+path the vehicle never takes. The rates are spherical **LOS angle derivatives**,
+not an IMU angular-velocity vector or a translational velocity: camera and
+airframe **rotational** ego-motion is removed by rotating the previous ray into
+the current camera frame before differentiating; vehicle translation remains
+part of the relative target motion. The rate estimate starts over at zero for
+the first box after a target loss, after a gap over 0.3 s between boxes, for a
+box marked `reanchored`, and after a box the estimator cannot use. A tracker
+that re-anchors without the mark (an older one) gets no restart: the jump then
+enters the rate filter as motion for a few frames.
 
-Tracker uses the image response's capture-time camera orientation for KF
-updates, and newer fresh bridge camera poses for low-latency projection at
-the actual pose sample time. If bridge
-camera feedback is unavailable, it explicitly warns and publishes capture-time
-bbox/LOS rather than fabricating an identity camera pose. Image debug messages
-retain their capture timestamp. Bridge rejects wrong-frame, non-finite,
-expired, future-dated or out-of-order valid LOS samples.
+The gimbal holds (target invalid, throttled warning `Rejecting target box`)
+for a box without any `/fpv/gimbal` sample, a repeated or non-increasing stamp,
+a stamp ahead of the clock, a box older than `gimbal.los_timeout`, or a line of
+sight outside the forward camera hemisphere.
+
+The camera intrinsics are drone_interceptor's `camera.*` parameters and rules
+("Camera intrinsics" below): the same names, the same derivation, the same refusals,
+so both nodes are configured alike.
+
+The trackers still publish `/fpv/target_los` (`geometry_msgs/msg/TwistStamped`:
+`twist.linear.y/z` the same pitch/yaw, `twist.angular.y/z` the same rates,
+`header.frame_id` `camera_flu` when valid); the acceptance mission script reads
+it for its visual-target calibration and its trajectory log. This node does not.
+
+### Camera intrinsics
+
+The same parameters and rules as drone_interceptor
+(`InterceptorNodeRelativeIMMUKF::resolve_camera_intrinsics`; the port is
+`include/camera_intrinsics.h`, pinned to the same values and error texts by
+`camera_intrinsics_test`):
+
+| Parameter | Default | Meaning |
+| --- | --- | --- |
+| `camera.width_px`, `camera.height_px` | 640, 480 | Image size in px; both must be positive |
+| `camera.fov_deg` | 0.0 | Horizontal field of view in degrees, in (0, 180): `fx = fy = (W / 2) / tan(fov / 2)`, principal point at the image centre. 0.0 = unset |
+| `camera.intrinsics` | `[]` | The 9-element row-major K matrix `[fx 0 cx; 0 fy cy; 0 0 1]`, used directly; it takes precedence when both are set. Default `[]` = unset |
+
+Exactly one source must be valid; otherwise the node refuses to start with
+`camera intrinsics unresolved: set camera.fov_deg to a horizontal FOV in (0,180) or
+camera.intrinsics to the 9-element row-major K matrix [fx 0 cx; 0 fy cy; 0 0 1]`. A
+matrix needs 9 entries, a finite positive `fx`/`fy`, and a finite `cx`/`cy` inside
+the image. A nonzero skew entry and a last row other than `[0 0 1]` are ignored with
+a warning; there is no lens-distortion model. What was resolved is logged once:
+`Camera intrinsics (fov_deg | intrinsics matrix): fx= fy= cx= cy= (WxH)`.
+
+One difference from drone_interceptor: the bridge needs the intrinsics only for a
+gimbal that tracks a target (serial gimbal, or the AirSim gimbal when
+`airsim.gimbal_enabled` is true), because only the MISSION loop reads the box. With
+a fixed-pitch strapdown camera or no gimbal at all the parameters are declared but
+not required.
+
+`parameters/sitl_parameters.yaml` carries the AirSim camera "0" (1536x960 at 72 deg,
+as `airsim_tracker`'s `camera.fov_deg` / `camera.width_px` / `camera.height_px`);
+`parameters/custom_link_parameters.yaml` the vehicle camera's matrix from
+`balloon_tracker_params.yaml` (MV-IMX265M, 6.0 mm, 3.45 um, 1520 -> 960 px:
+`fx = fy = 6.0 * 1000 / 3.45 * 960 / 1520`), which must equal the tracker's start-up
+line `Camera Intrinsics: fx= fy= px= py=`. Keep each block identical to the
+`camera:` block of the interceptor's parameter file for the same vehicle.
 
 ### Fixed-pitch strapdown camera
 
@@ -1002,7 +1059,10 @@ python3 test/airsim_gimbal_flight.py \
 
 Both models passed the declared pose/tracking criteria while continuously moving
 (100% of evaluated samples above 0.2 m/s; median horizontal speeds 0.78-0.94 m/s;
-minimum height 3.29 m in the latest reported runs):
+minimum height 3.29 m in the latest reported runs). These runs predate
+2026-11-30: the MISSION numbers were taken with the LOS the simulator tracker
+published from the image's capture pose, before the node started deriving it from
+the box and the nearest `/fpv/gimbal` sample; they have not been re-measured since:
 
 | Measurement (P95, degrees) | C20S | C200T |
 | --- | ---: | ---: |
@@ -1026,9 +1086,9 @@ The off-center/roll-coupled Jacobian and absent-axis rate-budget cases now have
 regression tests. Both AirSim-enabled and hardware-only builds passed; the
 bridge's six test groups and the tracker's seven tests passed.
 
-The LOS source is the actual scene's **TargetDrone actor-origin reference
-point**, projected using live camera poses and the tracker's
-`TargetLosEstimator`. It is not the visible mesh's bbox centroid, and this test
+The target source is the actual scene's **TargetDrone actor-origin reference
+point**, projected with live camera poses into the `/fpv/target_bbox` box from
+which the node derives the LOS. It is not the visible mesh's bbox centroid, and this test
 does **not** certify YOLO/NanoTrack acquisition or physical RC takeover. HORIZON
 is exercised by exiting MISSION without stopping aircraft motion.
 

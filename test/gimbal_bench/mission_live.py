@@ -3,20 +3,24 @@
 
 场景: P0 AIM上视 → P1 进MISSION → P2 目标-10°(下)收敛 → P3 目标+20°(上)收敛
       → P4 LOS停发(应减速保持) → P5 退MISSION(应回AIM上视)
-闭环 LOS: 订阅 /fpv/gimbal 相机俯仰, LOS_pitch(down+) = cam_up - target_up, 20Hz 新鲜发布。
+闭环目标: 订阅 /fpv/gimbal 相机俯仰, 视线角 pitch(down+) = cam_up - target_up (yaw = 0), 按节点的
+         相机内参 (parameters/custom_link_parameters.yaml 顶层 camera 段) 投成框, 20Hz 发布
+         /fpv/target_bbox。视线由节点自己从框和 /fpv/gimbal 算 (不再有 /fpv/target_los)。
 """
 import math, os, socket, struct, subprocess, sys, time
+import yaml
+from vision_msgs.msg import Detection2D
 sys.path.insert(0, '/home/nick/workspace/fpv_ws/src/apm_bridge/test')
 from sitl_odometry_test import encode
 
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data, QoSProfile, DurabilityPolicy
-from geometry_msgs.msg import TwistStamped
 from sensor_msgs.msg import Imu
 from std_msgs.msg import Bool, String
 
 BINARY = "/home/nick/workspace/fpv_ws/build/apm_bridge/custom_link_bridge_node"
+PARAMS = "/home/nick/workspace/fpv_ws/src/apm_bridge/parameters/custom_link_parameters.yaml"
 GIMBAL_PORT = "/dev/ttyUSB1"
 LOG = "/tmp/mission_live.log"
 DEG = math.pi / 180
@@ -31,7 +35,7 @@ class Harness(Node):
                                  QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.create_subscription(Imu, "/fpv/gimbal", self.cb_cam, qos_profile_sensor_data)
         self.mission_pub = self.create_publisher(Bool, "/fpv/mission_state", 1)
-        self.los_pub = self.create_publisher(TwistStamped, "/fpv/target_los", 10)
+        self.bbox_pub = self.create_publisher(Detection2D, "/fpv/target_bbox", 10)
         self.gimbal_sub_count = 0
 
     def cb_mode(self, m):
@@ -59,6 +63,14 @@ def main():
         stdout=open(LOG, "w"), stderr=subprocess.STDOUT)
     conn = server.accept()[0]
     conn.setblocking(False)
+    # the node's camera.* parameters (drone_interceptor's rules): the intrinsics matrix if set,
+    # else (W/2)/tan(fov/2) with the principal point at the image centre
+    camera = yaml.safe_load(open(PARAMS))["custom_link_bridge"]["ros__parameters"]["camera"]
+    if camera.get("intrinsics"):
+        fx, fy, cx, cy = (camera["intrinsics"][i] for i in (0, 4, 2, 5))
+    else:
+        fx = fy = (camera["width_px"] / 2.0) / math.tan(math.radians(camera["fov_deg"]) / 2.0)
+        cx, cy = camera["width_px"] / 2.0, camera["height_px"] / 2.0
     print(f"node pid {proc.pid}, tcp {port}", flush=True)
 
     state = dict(armed=False, mission=False, target=None, stop_los=False, samples=[])
@@ -79,13 +91,14 @@ def main():
             h.mission_pub.publish(Bool(data=state['mission']))
             if state['target'] is not None and not state['stop_los'] and h.cam_pitch is not None:
                 cam_up = -h.cam_pitch
-                los = TwistStamped()
-                los.header.stamp = h.get_clock().now().to_msg()
-                los.header.frame_id = "camera_flu"
-                los.twist.linear.y = math.radians(cam_up - state['target'])  # pitch 下正
-                los.twist.linear.z = 0.0
+                box = Detection2D()   # 像素中心 = 该视线角在图像里的位置 (相机 FLU: pitch 下正, yaw 左正)
+                box.header.stamp = h.get_clock().now().to_msg()
+                box.header.frame_id = "camera_frame"
+                box.bbox.center.position.x = cx - fx * math.tan(0.0)
+                box.bbox.center.position.y = cy + fy * math.tan(math.radians(cam_up - state['target']))
+                box.bbox.size_x = box.bbox.size_y = 200.0
                 los_seq += 1
-                h.los_pub.publish(los)
+                h.bbox_pub.publish(box)
             rclpy.spin_once(h, timeout_sec=0.002)
             t = time.monotonic()
             if h.cam_pitch is not None and ((not state['samples']) or (t - state['samples'][-1][0] > 0.05)):

@@ -18,6 +18,7 @@ namespace apm_bridge
         // A physical fixed mount cannot actuate; its pose/rates remain vehicle-derived.
         void setMode(GimbalMode) override {}
         void updateTargetLos(const TargetLos &) override {}
+        bool tracksTargetLos() const override { return false; }
 
     private:
         rclcpp::Node &node_;
