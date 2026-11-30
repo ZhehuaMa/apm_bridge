@@ -475,7 +475,8 @@ so both nodes are configured alike.
 The trackers still publish `/fpv/target_los` (`geometry_msgs/msg/TwistStamped`:
 `twist.linear.y/z` the same pitch/yaw, `twist.angular.y/z` the same rates,
 `header.frame_id` `camera_flu` when valid); the acceptance mission script reads
-it for its visual-target calibration and its trajectory log. This node does not.
+it for its visual-target calibration (static-target missions only) and two
+columns of its trajectory log. This node does not.
 
 ### Camera intrinsics
 
