@@ -87,10 +87,19 @@ namespace custom_link_bridge
             vehicle_ = node_.declare_parameter<std::string>("airsim.vehicle_name", "Copter");
             camera_ = node_.declare_parameter<std::string>("airsim.camera_name", "0");
             timeout_ = node_.declare_parameter<double>("airsim.timeout", 1.0);
+            // MISSION and HORIZON hand the simulator the camera's WORLD orientation (RPC
+            // simSetCameraOrientationWorld, into the camera's gimbal plant: Gimbal.ServoTimeConstant),
+            // instead of a pose relative to an airframe pose read one or two RPC earlier. With a
+            // relative pose the airframe's rotation between that read and the call landing (about
+            // 10-15 ms x body rate) goes straight into where the camera points. Needs a simulator
+            // plugin that has the plant and the RPC (2026-11-27).
+            world_commands_ = node_.declare_parameter<bool>("airsim.world_orientation_commands", false);
             if (port_ <= 0 || port_ > 65535 || !std::isfinite(timeout_) || timeout_ <= 0)
                 throw std::invalid_argument("Invalid AirSim gimbal port or timeout");
             RCLCPP_INFO(node_.get_logger(),
                         "AirSim gimbal owns camera pose; set camera Gimbal.Stabilization=0 to avoid competing controllers");
+            if (world_commands_)
+                RCLCPP_INFO(node_.get_logger(), "AirSim gimbal: MISSION/HORIZON send world camera orientations (gimbal plant)");
         }
 
         ~Impl() { stop(); }
@@ -338,7 +347,19 @@ namespace custom_link_bridge
                     RpcPose command;
                     command.position = {mount_position->x(), mount_position->y(), mount_position->z()};
                     command.orientation = {frd.x(), frd.y(), frd.z(), frd.w()};
-                    client.call("simSetCameraPose", camera_, command, vehicle_);
+                    if (world_commands_ && (mode == apm_bridge::GimbalMode::MISSION || mode == apm_bridge::GimbalMode::HORIZON)) {
+                        // the same orientation, as a world one: the plant keeps it whatever the airframe does
+                        const tf2::Quaternion ned = nedToEnu(body * relative);
+                        RpcQuaternion orientation;
+                        orientation.x_val = ned.x();
+                        orientation.y_val = ned.y();
+                        orientation.z_val = ned.z();
+                        orientation.w_val = ned.w();
+                        client.call("simSetCameraOrientationWorld", camera_, orientation, vehicle_);
+                    }
+                    else {
+                        client.call("simSetCameraPose", camera_, command, vehicle_);
+                    }
                     auto msg = std::make_unique<sensor_msgs::msg::Imu>();
                     msg->header.stamp = camera_stamp;
                     msg->header.frame_id = "base_link";
@@ -368,6 +389,24 @@ namespace custom_link_bridge
                     previous = measured_enu;
                     last_sample_time = sample_time;
                     callback_(std::move(msg));
+                }
+                catch (rpc::rpc_error &e)   // non-const: rpclib's get_error() is not const
+                {
+                    previous.reset();
+                    // rpclib's what() is the same line for every failed call ("rpc::rpc_error during
+                    // call"): name the call and quote the server. A plugin binary without an RPC this
+                    // node sends answers "could not find function '<name>'" (2026-11-27).
+                    std::string server_text;
+                    try
+                    {
+                        server_text = e.get_error().get().as<std::string>();
+                    }
+                    catch (...)
+                    {
+                    }
+                    RCLCPP_ERROR_THROTTLE(node_.get_logger(), *node_.get_clock(), 2000,
+                                         "AirSim gimbal API: %s failed%s%s", e.get_function_name().c_str(),
+                                         server_text.empty() ? "" : ": ", server_text.c_str());
                 }
                 catch (const std::runtime_error &e)
                 {
@@ -399,6 +438,7 @@ namespace custom_link_bridge
         std::string host_, vehicle_, camera_;
         int port_;
         double timeout_;
+        bool world_commands_ = false;
         std::atomic_bool running_{false};
         std::atomic<double> vehicle_heading_{0.0};
         std::atomic<apm_bridge::GimbalMode> mode_{apm_bridge::GimbalMode::HORIZON};

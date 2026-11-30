@@ -337,8 +337,45 @@ settling, mechanical stops and stale-feedback behavior.
 **AirSim setup:** set the controlled camera's
 `"Gimbal": {"Stabilization": 0.0}` and restart the Play session. Otherwise
 Unreal's built-in stabilization competes with `simSetCameraPose`, including
-overriding AIM. The tracker example settings have been updated. Camera control
-uses `airsim.host/port/vehicle_name/camera_name`, preserves the camera's initial
+overriding AIM. The tracker example settings have been updated.
+
+**Gimbal plant (2026-11-27):** also give the controlled camera
+`"Gimbal": {"Stabilization": 0.0, "ServoTimeConstant": 0.02}` (seconds). With
+it the simulator keeps the WORLD orientation that each `simSetCameraPose`
+meant at the time of the call, following it through a first-order servo, as a
+stabilizing gimbal does. Without it the camera is rigid in the airframe between
+this node's 42 Hz commands and the body rotation drags it off its line of
+sight (about 20 ms x pitch rate: 1-2 deg in the endgame of the interceptor
+scenario, `drone_interceptor/tools/airsim_diag/camera_drag.py`).
+
+**World camera orientations** (`airsim.world_orientation_commands: true`, off
+by default; on in `sitl_parameters.yaml`): with it MISSION and HORIZON hand the
+simulator the camera's world orientation (RPC `simSetCameraOrientationWorld`,
+into that gimbal plant) instead of a relative pose. A relative pose is
+interpreted against the airframe's pose when the call lands, while this loop
+computed it from a pose read one or two RPC earlier, so the airframe's
+rotation in between (10-15 ms x body rate) still went into the pointing:
+measured as a lag of +5 ms (median, upper quartile +12 ms) with relative poses,
+-2.6 ms (quartiles -2.8..-2.2) with world orientations, in the interceptor
+scenario (2026-11-27, `drone_interceptor/tools/airsim_diag/camera_drag.py`).
+With the airframe still, both paths put the camera in the same orientation;
+with the airframe turning 15 deg between the read and the landing, a relative
+pose is 15 deg off where this loop meant and a world orientation is not
+(`gimbal_world_orientation_test`). AIM keeps sending relative poses.
+
+Needs a simulator plugin with the RPC (cosys_airsim from 2026-11-27, and its
+`libAirLib.a` rebuilt - see "Gimbal plant" in cosys_airsim
+`docs/betaflight_sitl.md`). With an older plugin the loop logs
+`AirSim gimbal API: simSetCameraOrientationWorld failed: ... could not find
+function ...` every 2 s and the camera attitude stream stops: turn the
+parameter off or update the plugin. (rpclib's own `what()` says only
+"rpc::rpc_error during call"; the failed call and the server's text are logged
+since 2026-11-27.) A misspelled `airsim.camera_name` or `airsim.vehicle_name`
+shows the same way from simulator plugin 2026-11-30 on (`... simGetCameraInfo
+failed: ... There is no camera 'x' on vehicle 'y'`); an older plugin crashed on
+it.
+
+Camera control uses `airsim.host/port/vehicle_name/camera_name`, preserves the camera's initial
 body-relative position, and converts world ENU/FLU commands to relative NED/FRD
 poses. Configure the tracker with matching endpoint/camera names.
 
@@ -365,16 +402,25 @@ terminated) requests MANUAL as well, so host authority is released even if no
 transitions as the explicit `~/offboard` topic below - entering a mission no
 longer requires the pilot's OFFBOARD aux switch.
 
-The RC trigger pulse uses `channel_trigger` (hardware YAML: CH10/AUX6,
-zero-based index 9; SITL YAML: CH8/AUX4, index 7). Hold it **above 1900 for
-more than 0.5 s**. It is one-shot per hold and re-arms when the channel drops
-below 1100. A pulse only starts a
-locked, idle mission or dismisses a running one - a pulse without a lock is
-ignored with a warning, and it never toggles the tracker (arming edges own
-tracker start/stop). The AirSim-only exception is a pulse while disarmed:
-with `airsim.enabled=true` it publishes `ON` for non-arming vision/aim checks,
-even if a lock is already present. It never publishes `MISSION` or requests
-OFFBOARD while disarmed. Hardware and armed-flight pulse behavior is unchanged.
+The RC trigger pulse uses `channel_trigger`. The hardware YAML selects CH10/AUX6
+(zero-based index 9), and the SITL YAML selects CH8/AUX4 (index 7). Hold the
+channel **above 1900 for more than 0.5 s**. Once a pulse is accepted, drop the
+channel below 1100 to allow another pulse.
+
+A pulse dismisses a running mission. With no mission running, it starts one
+if vision or radar currently has a lock, or if vision had a lock within the
+last second. This grace period (`TRACKING_HOLDOVER_S`) covers the tracker's
+typical 0.3–0.7 s gap between losing and reacquiring a target. If there is no
+qualifying lock, the bridge logs a warning and retries about every 0.5 s
+while the channel stays high. A later retry can start the mission as soon
+as the lock returns.
+
+Arming and disarming normally start and stop the tracker. With
+`airsim.enabled=true`, a pulse while disarmed publishes `ON` for vision and aim
+checks without arming, even if a lock is already present. That pulse leaves the
+mission idle and OFFBOARD unrequested.
+`gimbal_node_test.py::test_rc_pulse_starts_and_stops_mission_only` checks the
+trigger behavior against the real node.
 
 ### Target LOS wire contract
 
@@ -485,6 +531,74 @@ controlling).
 ros2 topic pub --once /fpv/offboard std_msgs/msg/Bool "{data: true}"
 ros2 topic pub --once /fpv/offboard std_msgs/msg/Bool "{data: false}"
 ```
+
+### Telemetry timestamp monotonicity
+
+`Client::handleFrame` maps every telemetry frame's FC `ts_us` onto the host wall
+clock with the time-sync model (offset + skew fitted over the sync ring). Each
+sync sample refits the model and a persistent outlier re-locks it, so with a real
+FC (crystal drift up to +-7000 ppm) the mapped `hostUs` of a frame can be smaller
+than that of the frame before it although the host clock itself did not move.
+The node's telemetry callback (`client->setTelemetryCallback`) therefore passes
+every frame through `TelemetryStampGuard` (`include/telemetry_stamp_guard.h`)
+first:
+
+- `hostUs` not below the last accepted value: processed as before.
+- `hostUs` goes backwards and the local wall clock did not step relative to the
+  monotonic clock (difference change <= 1 ms): the regression comes from the
+  model, the frame is not processed (dropped) until the stamps pass the old
+  baseline again. This also covers the switch from arrival-time stamps to
+  model stamps when the first sync sample lands.
+- `hostUs` goes backwards and the local wall clock did step (NTP step, manual
+  time set): a genuine timeline change, the frame is accepted and the baseline
+  moves with it.
+- Safety valve: after 0.5 s (monotonic) of continuously dropped frames the next
+  frame is accepted and re-baselines the guard, so a badly off model can never
+  starve the telemetry.
+
+The guard is applied only to the frames whose payload starts with the controller's
+`ts_us` and whose stamp the node publishes (0x10, 0x11, 0x12, 0x14, 0x16, 0x17). The
+motors frame 0x13 starts with motor data: the client reads those bytes as a
+timestamp and maps them to an arbitrary instant, so letting it through the guard
+poisons the baseline (first flight on 2026-11-26: 0.5 s of telemetry blacked out
+every second once the motors ran).
+
+The same bytes caused a worse problem one level down, in `Client::handleFrame`
+itself: the timestamp mapping, the `last_ext_ts_us_` bookkeeping and the
+"timeline went backwards = FC reboot" reset ran on the first 4 bytes of EVERY
+frame. A motors frame with the motors at ~1211 us reads as `0xBD04BB04`, far
+outside one second of the real clock, so the next timestamped frame "went
+backwards" and reset the time-sync model - on every 0x13. With
+`custom_link_motors_stream` on (the SITL default) and sync at 1 Hz the model was
+valid for about one frame a second and every published stamp was the arrival
+time (the stamps in the recordings of 2026-11-26 have the arrival jitter, 0.6 ms
+standard deviation on a 5.4 ms period). `custom_link/frame_time.h` restricts the
+mapping to the frames that really start with `ts_us` (`test/frame_time_test.cpp`).
+
+Dropped frames are counted in the periodic `Custom link: ... stamps dropped N`
+diagnostics line. A frame that merely passes the old baseline again after a drop
+is a normal accept; only a re-base for a real clock step or the starvation valve
+logs a (throttled) warning. Link (re)establishment resets the guard.
+`test/telemetry_stamp_guard_test.cpp` covers these cases.
+
+### Simulator attitude increments (`/fpv/attitude_increment`)
+
+Simulator sessions only. When the simulator moves the body in one step without a
+twist (launcher-tray ground lock, kinematics lock), the AirSim plugin hands the
+missed rotation to the FC as a DATED attitude increment (0x21 trailer). The FC
+inserts it into its attitude solution at that attitude time and announces it in a
+`0x17` frame (`PayloadAttitudeInc`: `at_us`, and the rotation as a vector in
+0.01 deg in the body axes of `at_us`). The bridge republishes it unchanged on
+`/fpv/attitude_increment` (`geometry_msgs/Vector3Stamped`, rad). Its stamp is
+`at_us` mapped onto the host clock: the client maps the first 4 bytes of every
+frame, and in this frame they are the attitude time, so the stamp lies a few ms
+BEFORE the latest IMU message - by design. A consumer that integrates the
+`/mavros/imu/data` gyro on its own (the guidance node's strapdown attitude)
+inserts the rotation at that time between its own integration steps; adding it
+to the current attitude leaves part of the rotation behind in a roll-pitch
+manoeuvre. The frame does not go through `TelemetryStampGuard`: its stamp is an
+attitude time, not a sample time. See
+`drone_interceptor/src/attitude_increment_inserter.h`.
 
 ### CLI read/write service (`/fpv/cli`)
 

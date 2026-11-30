@@ -226,6 +226,9 @@ CustomLinkVehicleNode::CustomLinkVehicleNode()
     // ---------------- ROS 接口 ----------------
     imu_pub = this->create_publisher<sensor_msgs::msg::Imu>(
         "/mavros/imu/data", rclcpp::QoS(rclcpp::KeepLast(10)).best_effort());
+    // 仿真器补发的姿态增量（0x17）: FLU 体轴转动矢量（rad）。陀螺积分姿态的消费者施加它。
+    attitude_inc_pub = this->create_publisher<geometry_msgs::msg::Vector3Stamped>(
+        "/fpv/attitude_increment", rclcpp::QoS(rclcpp::KeepLast(10)).reliable());
     odom_pub = this->create_publisher<nav_msgs::msg::Odometry>(
         "/fpv/odom", rclcpp::QoS(rclcpp::KeepLast(10)).best_effort());
     rc_in_pub = this->create_publisher<mavros_msgs::msg::RCIn>(
@@ -456,6 +459,7 @@ CustomLinkVehicleNode::CustomLinkVehicleNode()
         if (up)
         {
             RCLCPP_INFO(this->get_logger(), "Custom link up");
+            telemetry_stamps_.reset(); // 新链路会话: 首帧重新基线
             // cli.bind_rx_on_connect: 每次链路建立成功后让接收机进配对模式
             //（0x24 CL_CLI_CMD_BIND_RX，同 CLI bind_rx）。请求由 CLI 工作线程
             // 执行，这里只置标志并唤醒。持锁置位避免丢唤醒。
@@ -475,13 +479,39 @@ CustomLinkVehicleNode::CustomLinkVehicleNode()
     client->setTelemetryCallback(
         [this](const custom_link::protocol::Frame &frame, uint32_t fcUs, int64_t hostUs) {
             using namespace custom_link::protocol;
+            // hostUs 由对时模型换算 (实机 FC 晶振漂移大, 每个对时样本都会重拟合), 可能比上一帧
+            // 回退一步而本地时钟并未跳变: 下游 (陀螺积分 dt、姿态/云台历史插值、ROS 时间戳)
+            // 不接受倒退的时间戳, 这类帧不处理。本地时钟真被改动 (NTP 步进/人工对时) 时的
+            // 回退是真实时间线变化, 接受并重新基线。
+            // 只保护载荷以飞控 ts_us 开头的帧（见 TelemetryStampGuard）；其余帧节点本就不处理。
+            const bool stamped = frame.msgId == MSG_FC_FAST || frame.msgId == MSG_FC_MEDIUM ||
+                frame.msgId == MSG_FC_SLOW || frame.msgId == MSG_FC_ODOMETRY ||
+                frame.msgId == MSG_FC_ESC_TELEMETRY;
+            switch (stamped ? telemetry_stamps_.accept(hostUs, custom_link::monoClockUs(), custom_link::wallClockUs())
+                            : apm_bridge::TelemetryStampGuard::Verdict::Accept)
+            {
+            case apm_bridge::TelemetryStampGuard::Verdict::Dropped:
+                telemetry_dropped.fetch_add(1, std::memory_order_relaxed);
+                return;
+            case apm_bridge::TelemetryStampGuard::Verdict::Rebased:
+                RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000,
+                                     "Custom link: telemetry timeline re-based (hostUs went backwards, %lu dropped)",
+                                     static_cast<unsigned long>(telemetry_dropped.load(std::memory_order_relaxed)));
+                break;
+            default:
+                break;
+            }
             switch (frame.msgId)
             {
             case MSG_FC_FAST:
             {
+                // 24 bytes; simulator sessions append a 4-byte trailer (the attitude's update
+                // time, for the simulator's own attitude-continuity link): unpack the prefix.
                 PayloadFast p;
-                if (frame.as(p))
+                if (frame.len >= sizeof(p)) {
+                    memcpy(&p, frame.payload.data(), sizeof(p));
                     handleFast(p, hostUs);
+                }
                 break;
             }
             case MSG_FC_MEDIUM:
@@ -510,6 +540,22 @@ CustomLinkVehicleNode::CustomLinkVehicleNode()
                 else
                     RCLCPP_ERROR_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
                                          "Invalid custom-link odometry payload size: %u", frame.len);
+                break;
+            }
+            case MSG_FC_ATTITUDE_INC:
+            {
+                // 仿真器补发的姿态增量（见 protocol.h）: 原样发布, stamp = at_us 换算到的主机时刻
+                // （帧开头 4 字节）, 由对陀螺做积分的消费者插在自己的积分姿态的该时刻。
+                PayloadAttitudeInc p;
+                if (frame.as(p)) {
+                    geometry_msgs::msg::Vector3Stamped msg;
+                    msg.header.stamp = rclcpp::Time(static_cast<int64_t>(hostUs) * 1000, RCL_ROS_TIME);
+                    msg.header.frame_id = "base_link";
+                    msg.vector.x = p.inc_cdeg[0] * 0.01 * kDegToRad;
+                    msg.vector.y = p.inc_cdeg[1] * 0.01 * kDegToRad;
+                    msg.vector.z = p.inc_cdeg[2] * 0.01 * kDegToRad;
+                    attitude_inc_pub->publish(msg);
+                }
                 break;
             }
             case MSG_FC_ESC_TELEMETRY:
@@ -554,7 +600,7 @@ CustomLinkVehicleNode::CustomLinkVehicleNode()
                 return;
             RCLCPP_INFO(this->get_logger(),
                         "Custom link: rtt %.2f ms (jitter %.2f), skew %+.0f ppm, FC offset %+.2f ms, "
-                        "rx %lu (F:%u M:%u S:%u O:%u), tx %lu, reconnects %lu",
+                        "rx %lu (F:%u M:%u S:%u O:%u), tx %lu, reconnects %lu, stamps dropped %lu",
                         sync.rtt_ms, sync.jitter_ms, sync.skew_ppm, sync.offset_ms,
                         static_cast<unsigned long>(stats.rx_frames),
                         stats.rx_per_msg[custom_link::protocol::MSG_FC_FAST & 7u],
@@ -562,7 +608,8 @@ CustomLinkVehicleNode::CustomLinkVehicleNode()
                         stats.rx_per_msg[custom_link::protocol::MSG_FC_SLOW & 7u],
                         stats.rx_per_msg[custom_link::protocol::MSG_FC_ODOMETRY & 7u],
                         static_cast<unsigned long>(stats.tx_frames),
-                        static_cast<unsigned long>(stats.reconnects));
+                        static_cast<unsigned long>(stats.reconnects),
+                        static_cast<unsigned long>(telemetry_dropped.load(std::memory_order_relaxed)));
         });
 
 }

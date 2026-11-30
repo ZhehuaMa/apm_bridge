@@ -1421,6 +1421,183 @@ namespace
         server.stop();
         std::cout << "PASS: all-model AirSim encoder reconstruction, lifecycle, mount and AIM/MISSION/HORIZON tracking\n";
     }
+
+    // airsim.world_orientation_commands: MISSION and HORIZON give the simulator the camera's WORLD
+    // orientation (RPC simSetCameraOrientationWorld, the setpoint of the simulator's gimbal plant)
+    // instead of a pose relative to an airframe pose read a few ms earlier (2026-11-27). Against a
+    // fake simulator that answers each RPC the way the real one does:
+    //   routing      MISSION/HORIZON send only world orientations, AIM only relative poses
+    //   equivalence  with an airframe that does not move, both paths put the camera in the same
+    //                world orientation
+    //   read-to-land  a relative pose is resolved against the airframe when it lands, so the body's
+    //                rotation since the pose this loop read goes straight into the camera; a world
+    //                orientation has no such window.
+    void airsimWorldOrientations()
+    {
+        rpc::server server("127.0.0.1", 0);
+        std::mutex mutex;
+        tf2::Quaternion read_body(0, 0, 0, 1);     // what simGetVehiclePose answers (NED)
+        tf2::Quaternion landing_body(0, 0, 0, 1);  // what a relative pose is resolved against when it lands
+        tf2::Quaternion camera_world(0, 0, 0, 1);  // where the camera points (NED)
+        tf2::Quaternion last_world(0, 0, 0, 1);
+        size_t relative_writes = 0, world_writes = 0;
+        const auto toRpc = [](const tf2::Quaternion &q) { return RpcOrientation{q.x(), q.y(), q.z(), q.w()}; };
+        const auto fromRpc = [](const RpcOrientation &q) {
+            return tf2::Quaternion(q.x_val, q.y_val, q.z_val, q.w_val).normalized();
+        };
+        server.bind("simGetCameraInfo", [&](const std::string &, const std::string &) {
+            std::lock_guard<std::mutex> lock(mutex);
+            RpcCamera result;
+            result.pose.orientation = toRpc(camera_world);
+            return result;
+        });
+        server.bind("simGetVehiclePose", [&](const std::string &) {
+            std::lock_guard<std::mutex> lock(mutex);
+            RpcPose result;
+            result.orientation = toRpc(read_body);
+            return result;
+        });
+        server.bind("simSetCameraPose", [&](const std::string &, const RpcPose &pose, const std::string &) {
+            std::lock_guard<std::mutex> lock(mutex);
+            camera_world = landing_body * fromRpc(pose.orientation);   // rigid, against the airframe at landing
+            ++relative_writes;
+        });
+        server.bind("simSetCameraOrientationWorld",
+            [&](const std::string &, const RpcOrientation &orientation, const std::string &) {
+            std::lock_guard<std::mutex> lock(mutex);
+            camera_world = last_world = fromRpc(orientation);          // what the plant holds (ideal servo)
+            ++world_writes;
+        });
+        server.async_run(1);
+        const tf2::Matrix3x3 ned_to_enu(0, 1, 0, 1, 0, 0, 0, 0, -1);
+        const tf2::Matrix3x3 flu_to_frd(1, 0, 0, 0, -1, 0, 0, 0, -1);
+        const auto toEnu = [&](const tf2::Quaternion &q) {
+            tf2::Quaternion result;
+            (ned_to_enu * tf2::Matrix3x3(q) * flu_to_frd).getRotation(result);
+            return result.normalized();
+        };
+        tf2::Quaternion body;
+        body.setRPY(.1, .15, .4);
+        const double turn = 15 * M_PI / 180;
+        tf2::Quaternion turned;
+        turned.setRPY(.1, .15 - turn, .4);
+        struct Result
+        {
+            size_t relative_in_horizon = 0, world_in_horizon = 0;
+            size_t relative_in_aim = 0, world_in_aim = 0, relative_in_mission = 0;
+            // the fake's camera and the last world command (NED); the attitude the node published (bridge frame)
+            tf2::Quaternion camera = tf2::Quaternion(0, 0, 0, 1), last_world = tf2::Quaternion(0, 0, 0, 1);
+            tf2::Quaternion published = tf2::Quaternion(0, 0, 0, 1);
+            double roll = 0, pitch = 0, yaw = 0, mission_error = 0;
+        };
+        const auto run = [&](bool world_commands, bool turning, bool aim_and_mission, const char *node_name) {
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                read_body = body;
+                landing_body = turning ? turned : body;
+                camera_world = body;
+                relative_writes = world_writes = 0;
+            }
+            rclcpp::NodeOptions options;
+            options.parameter_overrides({rclcpp::Parameter("airsim.enabled", true),
+                                         rclcpp::Parameter("airsim.port", static_cast<int64_t>(server.port())),
+                                         rclcpp::Parameter("airsim.vehicle_name", "TestVehicle"),
+                                         rclcpp::Parameter("gimbal.pitch_aim", 10.0),
+                                         rclcpp::Parameter("gimbal.pitch_travel_max", 120.0),
+                                         rclcpp::Parameter("gimbal.pitch_hold", 12.0),
+                                         rclcpp::Parameter("gimbal.tracking_max_rate", 140.0),
+                                         rclcpp::Parameter("gimbal.tracking_max_accel", 600.0),
+                                         rclcpp::Parameter("airsim.timeout", .2),
+                                         rclcpp::Parameter("airsim.world_orientation_commands", world_commands)});
+            auto node = std::make_shared<rclcpp::Node>(node_name, options);
+            node->declare_parameter<bool>("airsim.enabled", false);
+            Capture capture;
+            auto gimbal = apm_bridge::createGimbal(*node, [&](auto msg) { capture.receive(std::move(msg)); });
+            Result result;
+            gimbal->start();   // starts in HORIZON
+            std::this_thread::sleep_for(std::chrono::milliseconds(900));
+            require(capture.count() > 10, "AirSim world orientation callback missing");
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                result.camera = camera_world;
+                result.last_world = last_world;
+                result.relative_in_horizon = relative_writes;
+                result.world_in_horizon = world_writes;
+            }
+            tf2::Quaternion camera_enu;
+            tf2::fromMsg(capture.last().orientation, camera_enu);
+            result.published = camera_enu;
+            tf2::Matrix3x3(camera_enu).getRPY(result.roll, result.pitch, result.yaw);
+            if (aim_and_mission)
+            {
+                gimbal->setMode(apm_bridge::GimbalMode::AIM);
+                std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    result.relative_in_aim = relative_writes - result.relative_in_horizon;
+                    result.world_in_aim = world_writes - result.world_in_horizon;
+                }
+                // a world direction 23 deg below and 17 deg left of where the AIM camera points now
+                const double target_pitch = .4, target_yaw = -.3;
+                tf2::fromMsg(capture.last().orientation, camera_enu);
+                const auto world_target = tf2::quatRotate(camera_enu, tf2::Vector3(
+                    std::cos(target_pitch) * std::cos(target_yaw),
+                    std::cos(target_pitch) * std::sin(target_yaw), -std::sin(target_pitch)));
+                gimbal->setMode(apm_bridge::GimbalMode::MISSION);
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+                while (std::chrono::steady_clock::now() < deadline)
+                {
+                    tf2::fromMsg(capture.last().orientation, camera_enu);
+                    const auto ray = tf2::quatRotate(camera_enu.inverse(), world_target);
+                    const double error_pitch = std::atan2(-ray.z(), std::hypot(ray.x(), ray.y()));
+                    const double error_yaw = std::atan2(ray.y(), ray.x());
+                    result.mission_error = std::max(std::abs(error_pitch), std::abs(error_yaw));
+                    gimbal->updateTargetLos({true, error_pitch, error_yaw, 0, 0});
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                }
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    result.relative_in_mission = relative_writes - result.relative_in_horizon - result.relative_in_aim;
+                }
+            }
+            gimbal->stop();
+            return result;
+        };
+        const auto on = run(true, false, true, "gimbal_world_orientation_test");
+        const auto off = run(false, false, false, "gimbal_relative_pose_test");
+        const auto on_turned = run(true, true, false, "gimbal_world_orientation_turn_test");
+        const auto off_turned = run(false, true, false, "gimbal_relative_pose_turn_test");
+        server.stop();
+
+        const auto angle = [](const tf2::Quaternion &a, const tf2::Quaternion &b) { return a.angleShortestPath(b); };
+        // routing
+        require(on.world_in_horizon > 10 && on.relative_in_horizon == 0,
+                "world orientations on: HORIZON must send only simSetCameraOrientationWorld");
+        require(on.relative_in_aim > 3 && on.world_in_aim == 0,
+                "world orientations on: AIM must keep sending relative poses only");
+        require(on.relative_in_mission == 0 && on.mission_error < .03,
+                "world orientations on: MISSION did not centre the target with world orientations only");
+        require(off.world_in_horizon == 0 && off.relative_in_horizon > 10,
+                "world orientations off: HORIZON must send relative poses only");
+        // equivalence on a still airframe, level horizon, published attitude = the camera's
+        require(angle(on.camera, off.camera) < 1e-5,
+                "world and relative commands disagree on a still airframe");
+        // 1e-4 rad: the node rebuilds the orientation from its joint angles in single precision.
+        // The bridge frame is ENU, so the airframe's NED yaw of 0.4 is a heading of pi/2 - 0.4.
+        require(std::abs(on.roll) < 1e-4 && std::abs(on.pitch + 12 * M_PI / 180) < 1e-4 &&
+                    std::abs(on.yaw - (M_PI_2 - .4)) < 1e-4,
+                "HORIZON world orientation does not hold the level horizon and the airframe's heading");
+        require(angle(on.published, toEnu(on.last_world)) < 1e-5,
+                "the published attitude is not the world orientation the simulator holds");
+        // read-to-land
+        require(angle(on_turned.camera, on.camera) < 1e-5,
+                "the airframe's rotation between the read and the landing entered a world orientation");
+        require(std::abs(angle(off_turned.camera, off.camera) - turn) < 1e-4,
+                "relative poses are expected to take the airframe's rotation between the read and the landing");
+        std::cout << "PASS: world camera orientations (routing, equivalence with relative poses, "
+                     "read-to-landing turn " << angle(off_turned.camera, off.camera) * 180 / M_PI << " deg vs "
+                  << angle(on_turned.camera, on.camera) * 180 / M_PI << " deg)\n";
+    }
 #else
     void airsimBackend()
     {
@@ -1527,6 +1704,12 @@ int main(int argc, char **argv)
         if (argc > 1 && std::string(argv[1]) == "--airsim-live")
         {
             liveAirsimPose();
+            rclcpp::shutdown();
+            return 0;
+        }
+        if (argc > 1 && std::string(argv[1]) == "--world-orientations")
+        {
+            airsimWorldOrientations();
             rclcpp::shutdown();
             return 0;
         }
