@@ -28,7 +28,6 @@ from rclpy.node import Node
 from rclpy.parameter_client import AsyncParameterClient
 from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
 from scipy.spatial.transform import Rotation
-from geometry_msgs.msg import TwistStamped
 from ament_index_python.packages import get_package_prefix
 from mavros_msgs.msg import ExtendedState, State
 from nav_msgs.msg import Odometry
@@ -40,8 +39,7 @@ from vision_msgs.msg import Detection2D
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import propulsion_model as pm
 import yaml
-from sitl_support import VerticalEstimator, euler, enu_flu
-from airsim_tracker.target_los import TargetLosEstimator
+from sitl_support import VerticalEstimator, euler
 
 
 def vector(value):
@@ -95,7 +93,8 @@ class FlightObserver(Node):
         self.arm_pub = self.create_publisher(Bool, "/fpv/arm", 10)
         self.mission_pub = self.create_publisher(Bool, "/fpv/mission_state", 10)
         self.trigger_pub = self.create_publisher(Header, "/fpv/tracker_trigger", 10)
-        self.los_pub = self.create_publisher(TwistStamped, "/fpv/target_los", 10)
+        # Only the box is published: the bridge derives the target LOS from it and the
+        # /fpv/gimbal sample nearest to its stamp (it no longer subscribes to /fpv/target_los).
         self.bbox_pub = self.create_publisher(Detection2D, "/fpv/target_bbox", 10)
         self.create_subscription(State, "/mavros/state", lambda m: self.receive("state", m), 10)
         self.create_subscription(Odometry, "/fpv/odom", lambda m: self.receive("odom", m), qos_profile_sensor_data)
@@ -217,7 +216,8 @@ def run_flight(client, node, output, args):
               "pitch_aim_deg": args.pitch_aim, "requested_aim_pitch_deg": -90 + args.pitch_aim,
               "ros_domain_id": args.ros_domain_id,
               "control": "ROS/custom-link only", "physics": "live UE/Cosys-AirSim",
-              "los_source": "TargetDrone actor-origin geometric reference, using TargetLosEstimator; not a visual bbox centroid",
+              "los_source": "TargetDrone actor-origin geometric reference projected into the image (bbox only; the bridge "
+                            "derives the LOS from the box and /fpv/gimbal); not a visual bbox centroid",
               "thresholds": {"aim_relative_error_p95_deg": 1.0, "horizon_pitch_error_p95_deg": 1.5,
                              "mission_pitch_error_p95_deg": 2.0, "mission_yaw_error_p95_deg": 2.0,
                              "minimum_airborne_height_m": 2.0, "minimum_motion_fraction": .8,
@@ -226,7 +226,6 @@ def run_flight(client, node, output, args):
     previous: tuple[float, Rotation] | None = None
     aim_rotation = Rotation.identity()
     focal = 768 / math.tan(math.radians(72) / 2)
-    estimator = TargetLosEstimator(focal, (768, 480))
     target_global = vector(client.simGetObjectPose("TargetDrone").position)
     origin = vector(read_kinematics(client).position)
     local_offset = vector(client.simGetObjectPose("Copter").position) - origin
@@ -260,26 +259,15 @@ def run_flight(client, node, output, args):
         if ray[0] <= 0 and publish_los:
             raise RuntimeError("Target moved behind the camera")
         angles = np.array([math.atan2(ray[2], math.hypot(ray[0], ray[1])), -math.atan2(ray[1], ray[0])])
-        published_rates = np.zeros(2)
+        published_rates = np.full(2, np.nan)   # the LOS rates are no longer published by this tool
         if publish_los:
             center = (768 + focal * ray[1] / ray[0], 480 + focal * ray[2] / ray[0])
-            camera_flu_to_enu = Rotation.from_quat(enu_flu(camera.orientation)).as_matrix()
-            published_angles, rates = estimator.update(center, stamp.nanoseconds * 1e-9, camera_flu_to_enu)
-            published_rates = rates
-            if np.max(np.abs(published_angles - angles)) > 1e-6:
-                raise AssertionError("Tracker LOS axes disagree with independent FRD ground-truth projection")
-            los = TwistStamped()
-            los.header.stamp = stamp.to_msg()
-            los.header.frame_id = "camera_flu"
-            los.twist.linear.y, los.twist.linear.z = map(float, published_angles)
-            los.twist.angular.y, los.twist.angular.z = map(float, rates)
             bbox = Detection2D()
-            bbox.header.stamp = los.header.stamp
+            bbox.header.stamp = stamp.to_msg()
             bbox.header.frame_id = "camera_frame"
             bbox.bbox.center.position.x, bbox.bbox.center.position.y = map(float, center)
             bbox.bbox.size_x = bbox.bbox.size_y = 30.0
             node.bbox_pub.publish(bbox)
-            node.los_pub.publish(los)
         now = time.monotonic()
         rates = np.zeros(3)
         if previous is not None:
@@ -305,7 +293,6 @@ def run_flight(client, node, output, args):
 
     def stage(name, duration, desired_mode, settling=1.0, publish_los=False):
         wait_until(lambda: node.mode == desired_mode, node, 3, f"{name} mode not acknowledged")
-        estimator.reset()
         begin = time.monotonic()
         measured = []
         all_stage = []
@@ -411,8 +398,8 @@ def run_flight(client, node, output, args):
             raise RuntimeError("Another ROS flight controller is publishing: " +
                 repr([(info.node_name, info.topic_type) for topic in ("/fpv/control_command_raw", "/fpv/control_command")
                       for info in node.get_publishers_info_by_topic(topic)]))
-        if node.count_publishers("/fpv/target_los") != 1:
-            raise RuntimeError("Another target LOS publisher is running")
+        if node.count_publishers("/fpv/target_bbox") != 1:
+            raise RuntimeError("Another target box publisher is running")
         if node.state.armed:
             raise RuntimeError("Test requires an initially disarmed aircraft")
         with node.lock:

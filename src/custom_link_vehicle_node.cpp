@@ -297,7 +297,20 @@ CustomLinkVehicleNode::CustomLinkVehicleNode()
         });
 
     mission_gimbal_on_ground = this->declare_parameter<bool>("gimbal.mission_on_ground", false);
-    gimbal = apm_bridge::createGimbal(*this, [publisher = gimbal_imu_pub](auto msg) {
+    gimbal = apm_bridge::createGimbal(*this, [this, publisher = gimbal_imu_pub](auto msg) {
+        // Keep every camera attitude this node publishes: a tracker box is read with the sample
+        // nearest to its stamp, as the vehicle tracker reads the stream.
+        const int64_t stamp = rclcpp::Time(msg->header.stamp).nanoseconds();
+        const auto &q = msg->orientation;
+        if (stamp > 0 && !(q.w == 0.0 && q.x == 0.0 && q.y == 0.0 && q.z == 0.0)) {
+            try {
+                camera_rotation_history.push(stamp, apm_bridge::rotationFromQuaternion(q.w, q.x, q.y, q.z));
+            }
+            catch (const std::invalid_argument &) {
+                RCLCPP_ERROR_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+                                      "Camera attitude on /fpv/gimbal is not a rotation; not kept for the target LOS");
+            }
+        }
         publisher->publish(std::move(msg));
     });
     // 初始模式在 gimbal->start() 之前发布, 确保排在回中完成之前: 回中极快
@@ -317,46 +330,97 @@ CustomLinkVehicleNode::CustomLinkVehicleNode()
             gimbal->setMode(apm_bridge::GimbalMode::AIM);
         gimbal->start();
     }
+    // The MISSION gimbal loop's target LOS is derived HERE from the tracker's box, the way the
+    // vehicle tracker derives the /fpv/target_los this node used to subscribe to (removed
+    // 2026-11-30): the camera attitude is the /fpv/gimbal sample nearest to the box's stamp - the
+    // vehicle tracker has no capture-time pose either - and the rates come from the trackers'
+    // filter. In the simulator this replaces a LOS computed from the image's true capture pose,
+    // a path the vehicle never takes.
+    //
+    // The box is measured in pixels, so the derivation needs the camera intrinsics. They are
+    // drone_interceptor's camera.* parameters and rules (camera_intrinsics.h), so both nodes are
+    // configured alike and refuse the same mistakes. They matter only to a gimbal that tracks a
+    // target: for one, neither camera.fov_deg nor camera.intrinsics being valid stops the node.
     if (!this->has_parameter("gimbal.los_timeout"))
         this->declare_parameter<double>("gimbal.los_timeout", 0.3);
-    target_los_sub = this->create_subscription<geometry_msgs::msg::TwistStamped>(
-        "/fpv/target_los", rclcpp::QoS(1).best_effort(),
-        [this](const geometry_msgs::msg::TwistStamped::SharedPtr msg) {
-            if (!gimbal)
-                return;
+    apm_bridge::declareCameraParameters(*this);
+    if (gimbal && gimbal->tracksTargetLos()) {
+        const apm_bridge::CameraIntrinsics camera = apm_bridge::cameraIntrinsicsFromParameters(*this);
+        if (!this->has_parameter("gimbal.los_rate_tau"))
+            this->declare_parameter<double>("gimbal.los_rate_tau", 0.12);
+        target_los_estimator = std::make_unique<apm_bridge::TargetLosEstimator>(
+            camera.fx, camera.fy, camera.cx, camera.cy,
+            this->get_parameter("gimbal.los_rate_tau").as_double());
+    }
+    target_bbox_sub = this->create_subscription<vision_msgs::msg::Detection2D>(
+        "/fpv/target_bbox", rclcpp::QoS(rclcpp::KeepLast(10)).best_effort(),
+        [this](const vision_msgs::msg::Detection2D::SharedPtr msg) {
+            if (!target_los_estimator)
+                return;   // no gimbal that tracks a target
             apm_bridge::TargetLos target;
-            const auto &angles = msg->twist.linear;
-            const auto &rates = msg->twist.angular;
             const int64_t stamp = rclcpp::Time(msg->header.stamp).nanoseconds();
             const int64_t now = this->now().nanoseconds();
             if (now < last_los_clock)
             {
                 last_los_stamp = 0;
+                target_los_estimator->reset();   // the stamps start over: so does the rate filter
                 RCLCPP_WARN(this->get_logger(), "ROS clock moved backwards; resetting target LOS sequence");
             }
             last_los_clock = now;
             const double age = (now - stamp) * 1e-9;
-            target.valid = msg->header.frame_id == "camera_flu" &&
-                std::isfinite(angles.y) && std::isfinite(angles.z) &&
-                std::isfinite(rates.y) && std::isfinite(rates.z) &&
-                std::abs(angles.y) < M_PI_2 - 1e-6 && std::abs(angles.z) < M_PI_2 - 1e-6 &&
-                age >= 0 && age <= this->get_parameter("gimbal.los_timeout").as_double() &&
-                stamp > last_los_stamp;
-            if (target.valid)
+            const bool has_box = !msg->header.frame_id.empty();   // "camera_frame": the trackers' box frame
+            bool measured = false;
+            if (!has_box)
             {
-                last_los_stamp = stamp;
-                target.pitch = angles.y;
-                target.yaw = angles.z;
-                target.pitch_rate = rates.y;
-                target.yaw_rate = rates.z;
-                target.age = age;
+                target_los_estimator->reset();   // the trackers restart their rate filter without a box
             }
-            else
+            else if (stamp > last_los_stamp)
             {
-                if (!msg->header.frame_id.empty())
-                    RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
-                        "Rejecting target LOS: invalid frame, values, stale or non-increasing timestamp");
+                if (msg->id == apm_bridge::kReanchoredBoxId)
+                {
+                    // the tracker re-anchored this box on its detector: the rate estimated before it is void
+                    target_los_estimator->reset();
+                }
+                tf2::Matrix3x3 rotation;
+                if (age >= 0 && stamp > target_los_estimator->lastStampNs() &&
+                    camera_rotation_history.nearest(stamp, rotation))
+                {
+                    try
+                    {
+                        const auto los = target_los_estimator->update(msg->bbox.center.position.x,
+                                                                     msg->bbox.center.position.y, stamp, rotation);
+                        target.pitch = los.pitch;
+                        target.yaw = los.yaw;
+                        target.pitch_rate = los.pitch_rate;
+                        target.yaw_rate = los.yaw_rate;
+                        measured = true;
+                    }
+                    catch (const std::invalid_argument &error)
+                    {
+                        target_los_estimator->reset();
+                        RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+                                             "Rejecting target box: %s", error.what());
+                    }
+                }
             }
+            if (measured)
+            {
+                target.valid = std::abs(target.pitch) < M_PI_2 - 1e-6 &&
+                               std::abs(target.yaw) < M_PI_2 - 1e-6 &&
+                               age <= this->get_parameter("gimbal.los_timeout").as_double();
+                if (target.valid)
+                {
+                    last_los_stamp = stamp;
+                    target.age = age;
+                }
+            }
+            if (has_box && !measured)
+                RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+                                     "Rejecting target box: repeated or non-increasing timestamp, a stamp ahead of the clock, "
+                                     "or no camera attitude on /fpv/gimbal");
+            else if (has_box && !target.valid)
+                RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+                                     "Rejecting target box: stale timestamp, or line of sight outside the forward hemisphere");
             gimbal->updateTargetLos(target);
         });
     gimbal_trigger_sub = this->create_subscription<std_msgs::msg::Header>(

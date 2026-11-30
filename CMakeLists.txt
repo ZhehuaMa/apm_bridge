@@ -21,6 +21,7 @@ find_package(tf2_geometry_msgs REQUIRED)
 find_package(quadrotor_msgs REQUIRED)
 find_package(mavros_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
+find_package(vision_msgs REQUIRED)
 
 include_directories(include)
 
@@ -43,6 +44,7 @@ target_link_libraries(xfgimbal
 # (USE_CUSTOM_LINK, serial/TCP-SITL) 桥接; 云台经私有协议直驱 (默认 C-20S)。
 add_executable(custom_link_bridge_node
   src/custom_link_vehicle_node.cpp
+  src/camera_intrinsics.cpp
   src/airsim_gimbal.cpp
   src/gimbal_factory.cpp
   src/strapdown_gimbal.cpp
@@ -58,6 +60,7 @@ target_link_libraries(custom_link_bridge_node
   tf2_ros::tf2_ros
   tf2_geometry_msgs::tf2_geometry_msgs
   sensor_msgs::sensor_msgs
+  vision_msgs::vision_msgs
   quadrotor_msgs::quadrotor_msgs
   mavros_msgs::mavros_msgs
   nav_msgs::nav_msgs
@@ -137,6 +140,13 @@ if(BUILD_TESTING)
   add_test(NAME frame_time_test COMMAND frame_time_test)
   add_executable(gimbal_tracking_test test/gimbal_tracking_test.cpp)
   add_test(NAME gimbal_tracking_test COMMAND gimbal_tracking_test)
+  add_executable(camera_intrinsics_test test/camera_intrinsics_test.cpp)
+  target_include_directories(camera_intrinsics_test PRIVATE include)
+  add_test(NAME camera_intrinsics_test COMMAND camera_intrinsics_test)
+  add_executable(target_los_test test/target_los_test.cpp)
+  target_include_directories(target_los_test PRIVATE include)
+  target_link_libraries(target_los_test tf2_geometry_msgs::tf2_geometry_msgs)
+  add_test(NAME target_los_test COMMAND target_los_test)
   find_package(ament_cmake_pytest REQUIRED)
   ament_add_pytest_test(sitl_bridge_test test/sitl_bridge_test.py)
   ament_add_pytest_test(thrust_model_test test/thrust_model_test.py)
