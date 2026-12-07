@@ -86,7 +86,7 @@ custom_link_bridge:
       # 接收机进入配对模式。FC 成功应答 "binding..." 并记 INFO 日志；
       # 被拒/失败记 WARN。换新遥控器/接收机配对时临时打开，平时保持
       # false 以免每次上电都打断正常接收。
-      bind_rx_on_connect: false
+      bind_rx_on_connect: true
 
     landed:
       airborne_altitude: 0.5
@@ -102,15 +102,12 @@ custom_link_bridge:
     #                0.0 = 未设置。
     #   intrinsics:  9 元素行主序 K 矩阵 [fx 0 cx; 0 fy cy; 0 0 1], 直接使用; 两者都设时
     #                优先于 fov_deg。倾斜项与末行会被检查但不建模; 不含镜头畸变模型。
-    # 真机取值必须等于 drone_tracker 启动日志的 "Camera Intrinsics: fx= fy= px= py="。
-    # 下面按 balloon_tracker_params.yaml 算出 (MV-IMX265M, 6.0 mm 镜头, 3.45 um 像元,
-    # 1520 -> 960 输出): fx = fy = 6.0 * 1000 / 3.45 * 960 / 1520 = 1098.398, cx = cy = 960 / 2
-    # (等价于 fov_deg = 47.21)。换镜头/分辨率/裁剪时同步改这里和跟踪器参数。
+    # 换镜头/分辨率/裁剪时同步改这里和跟踪器参数。
     camera:
-      width_px: 960
-      height_px: 960
-      fov_deg: 0.0
-      intrinsics: [1098.3981693, 0.0, 480.0, 0.0, 1098.3981693, 480.0, 0.0, 0.0, 1.0]
+      width_px: 1920
+      height_px: 1200
+      fov_deg: 71.51 # Horizontal FOV, 71.51° with 4mm lens, 51.28 with 6mm lens for SC233HGS
+      # intrinsics: [1098.3981693, 0.0, 480.0, 0.0, 1098.3981693, 480.0, 0.0, 0.0, 1.0]
 
     # 留空使用固定俯仰角的捷联相机；非空使用 XFrobot 串口云台。
     gimbal_port: "/dev/ttyS10"
