@@ -75,10 +75,11 @@ namespace
         return p;
     }
 
-    /// custom_link_parameters.yaml since 2026-12-08: 0.5 / 0.2 as before, height above the arming spot.
+    /// custom_link_parameters.yaml since 2026-12-15: 2.5 / 0.2, height above the arming spot.
     Params real()
     {
         Params p;
+        p.airborne_altitude = 2.5;
         p.altitude_ema_window = 20;
         p.vertical_speed_window = 0.3;
         p.reference_from_disarmed = true;
@@ -921,6 +922,14 @@ namespace
         for (int s = 0; s < 20; ++s)
             before += real_parked_flight_goes_in_air(Params(), 300u + static_cast<uint64_t>(s), 0.9);
         require(before == 20, "previous real-vehicle behaviour: 0.9 m above the FC's zero is IN_AIR every time");
+        // 2026-12-15: hand-held launch. The operator arms low, then lifts the craft to the aiming height and
+        // may raise it further looking for the target; every height up to the 2.5 m threshold is preparation.
+        for (const double offset : {0.7, 1.5, 2.2}) {
+            int lifted = 0;
+            for (int s = 0; s < 400; ++s)
+                lifted += real_parked_flight_goes_in_air(real(), 400u + static_cast<uint64_t>(s), offset);
+            require(lifted == 0, "real vehicle: held 0.7-2.2 m above the arming spot while aiming: never IN_AIR");
+        }
         // a take-off from that tray is IN_AIR, a landing back on it ON_GROUND
         Rig rig(real(), Baro::Kind::RealVehicle, 301u, 0.08);
         rig.run(3.0, false, [](double) { return 0.9; });
@@ -936,16 +945,16 @@ namespace
     {
         // the bridge (re)started with the FC already armed: no arming-spot reference exists
         Rig high(real(), Baro::Kind::RealVehicle, 302u, 0.08);
-        high.run(3.0, true, [](double) { return 0.9; });
+        high.run(3.0, true, [](double) { return 3.0; });
         require(!high.detector().referenceValid(), "real vehicle: no reference while armed from the start");
-        require(high.state() == kInAir, "real vehicle: 0.9 m above the FC's zero is IN_AIR, as before");
+        require(high.state() == kInAir, "real vehicle: 3.0 m above the FC's zero is IN_AIR, as before");
         Rig low(real(), Baro::Kind::RealVehicle, 302u, 0.08);
         low.run(3.0, true, zero);
         require(low.state() == kOnGround, "real vehicle: at the FC's zero is ON_GROUND, as before");
         low.feed(0.0, false);
         require(low.detector().referenceValid(), "real vehicle: a disarmed frame gives the reference");
-        low.run(3.0, true, [](double) { return 0.9; });
-        require(low.state() == kInAir, "real vehicle: armed again 0.9 m above the arming spot: IN_AIR");
+        low.run(3.0, true, [](double) { return 3.0; });
+        require(low.state() == kInAir, "real vehicle: armed again 3.0 m above the arming spot: IN_AIR");
     }
 
     // ---- pinned after the review of the first version (2026-12-08) ----

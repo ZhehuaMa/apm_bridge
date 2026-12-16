@@ -362,11 +362,16 @@ namespace
         tf2::Quaternion body;
         body.setRPY(.4, -.3, 1.2);
         const apm_bridge::GimbalAxes axes{true, true, true};
-        // 立装矩阵: 基座绕 FRD +Y 右旋 90°, 编码器零位相机朝机身上方 (-Z_FRD)
-        tf2::Matrix3x3 mount_up_matrix(0, 0, 1, 0, 1, 0, -1, 0, 0);
-        tf2::Quaternion mount_up;
-        mount_up_matrix.getRotation(mount_up);
-        mount_up.normalize();
+        // 真机立装矩阵 (custom_link_parameters.yaml), 作用在 FLU 链上: 三列 = 关节零位时
+        // 相机 X (光轴)/Y (图像左)/Z (图像上) 在机体的方向 —— 光轴沿机体 +Z (朝天)、图像上
+        // 朝机尾; 数值上是绕 FLU +Y 的 -90° 旋转。它的逆向 (光轴朝下) 作为对照安装。
+        tf2::Matrix3x3 upright_matrix(0, 0, -1, 0, 1, 0, 1, 0, 0);
+        tf2::Quaternion upright;
+        upright_matrix.getRotation(upright);
+        upright.normalize();
+        tf2::Quaternion inverted;
+        tf2::Matrix3x3(0, 0, 1, 0, 1, 0, -1, 0, 0).getRotation(inverted);
+        inverted.normalize();
 
         // 1) 默认 mount (恒等) 与显式恒等 mount 逐位一致
         const apm_bridge::GimbalJointAngles joints{-.6, .45, .8};
@@ -377,15 +382,12 @@ namespace
                 "explicit identity mount differs from the default-argument pose");
 
         // 2) mount 正反往返: 前向复合后逆解恢复关节角 (含反向 90° 与复合旋转)
-        tf2::Quaternion mount_down;
-        tf2::Matrix3x3(0, 0, -1, 0, 1, 0, 1, 0, 0).getRotation(mount_down);
-        mount_down.normalize();
         tf2::Quaternion mount_compound;
-        tf2::Matrix3x3(mount_up_matrix * tf2::Matrix3x3(
+        tf2::Matrix3x3(upright_matrix * tf2::Matrix3x3(
             std::cos(.5), -std::sin(.5), 0, std::sin(.5), std::cos(.5), 0, 0, 0, 1)
         ).getRotation(mount_compound);
         mount_compound.normalize();
-        for (const auto &mount : {mount_up, mount_down, mount_compound})
+        for (const auto &mount : {upright, inverted, mount_compound})
         {
             const auto pose = apm_bridge::gimbalCameraToWorld(body, joints, axes, mount);
             const auto recovered = apm_bridge::gimbalJointAngles(body.inverse() * pose, axes, mount);
@@ -394,26 +396,48 @@ namespace
                     "mount-aware encoder decomposition lost the pose");
         }
 
-        // 3) 复合序不变量: 零关节 + 水平机体 => 位姿恰为安装旋转本身
-        //    (立装矩阵下, 编码器零位的融合光轴 = mount 的 X 轴方向)
+        // 3) 复合序不变量: 零关节 + 水平机体 => 位姿恰为安装旋转本身; 立装矩阵下
+        //    编码器零位的光轴 = 机体 +Z (朝天), 图像上 = 机体 -X (朝机尾)
         const auto zero_pose = apm_bridge::gimbalCameraToWorld(
-            tf2::Quaternion(0, 0, 0, 1), {0, 0, 0}, axes, mount_up);
-        require(std::abs(zero_pose.dot(mount_up)) > 1 - 1e-9,
+            tf2::Quaternion(0, 0, 0, 1), {0, 0, 0}, axes, upright);
+        require(std::abs(zero_pose.dot(upright)) > 1 - 1e-9,
                 "zero joints must compose to the bare mount rotation");
+        const auto zero_boresight = tf2::quatRotate(zero_pose, tf2::Vector3(1, 0, 0));
+        const auto zero_image_up = tf2::quatRotate(zero_pose, tf2::Vector3(0, 0, 1));
+        require(zero_boresight.z() > .9999 && zero_image_up.x() < -.9999,
+                "upright mount: at encoder zero the camera must look along body +Z with image up toward the tail");
+        // 4) 单俯仰轴: 光轴在机体 X-Z 平面内高出机头的仰角 = 关节角 + 90° (机头侧为负关节;
+        //    2026-12-14 真机台架: 云台 IMU 俯仰 80°/水平/110° ↔ 关节 -10°/-95°/+17°)
+        for (const double joint : {-110.0, -95.0, -10.0, 0.0, 17.0, 110.0})
+        {
+            const auto pose = apm_bridge::gimbalCameraToWorld(
+                tf2::Quaternion(0, 0, 0, 1), {0, joint * radians, 0}, {false, true, false}, upright);
+            const auto boresight = tf2::quatRotate(pose, tf2::Vector3(1, 0, 0));
+            const double elevation = std::atan2(boresight.z(), boresight.x()) / radians;
+            require(std::abs(boresight.y()) < 1e-12 &&
+                    std::abs(std::remainder(elevation - (joint + 90), 360.0)) < 1e-9,
+                    "upright mount: boresight elevation above the nose must be joint + 90 deg");
+        }
 
-        // 5) 参数校验: 尺寸/正交性/右手性拒绝
+        // 5) 参数校验: 尺寸/正交性/右手性/俯仰轴方向
         const auto make_node = [](const std::vector<double> &matrix) {
             rclcpp::NodeOptions options;
             options.parameter_overrides({rclcpp::Parameter(
                 "gimbal.mount_rotation", matrix)});
             return std::make_shared<rclcpp::Node>("mount_param_test", options);
         };
-        const std::vector<double> valid{0, 0, 1, 0, 1, 0, -1, 0, 0};
-        xfrobot::GimbalConfig::fromParameters(*make_node(valid));
+        const std::vector<double> valid{0, 0, -1, 0, 1, 0, 1, 0, 0};   // 真机立装
+        const auto mounted_config = xfrobot::GimbalConfig::fromParameters(*make_node(valid));
+        require(std::abs(mounted_config.mountBoresightElevationDeg() - 90) < 1e-9,
+                "the vehicle's mount must put the boresight 90 deg up at joint zero");
+        // 俯仰轴偏离机体 Y 5° 仍在容差内
+        xfrobot::GimbalConfig::fromParameters(*make_node({1, 0, 0, 0, .9961947, -.0871557, 0, .0871557, .9961947}));
         for (const auto &bad : std::vector<std::vector<double>>{
                  {1, 0, 0, 0, 1, 0},                            // 尺寸错
                  {1, 0, 0, 0, 2, 0, 0, 0, 1},                   // 非正交 (缩放)
-                 {1, 0, 0, 0, 1, 0, 0, 0, -1}})                 // 反射 (det=-1)
+                 {1, 0, 0, 0, 1, 0, 0, 0, -1},                  // 反射 (det=-1)
+                 {1, 0, 0, 0, .8660254, -.5, 0, .5, .8660254},   // 俯仰轴偏离机体 Y 30°
+                 {0, 0, 1, 0, -1, 0, 1, 0, 0}})                 // 相机绕自身光轴翻装 180°: 俯仰轴指向机体 -Y
             try
             {
                 xfrobot::GimbalConfig::fromParameters(*make_node(bad));
@@ -422,8 +446,83 @@ namespace
             catch (const std::invalid_argument &)
             {
             }
-        std::cout << "PASS: mount rotation identity default, round-trips, composition invariant "
-                     "and parameter validation\n";
+
+        // 6) 参数语义 (用户 2026-12-14): pitch_aim 与 MISSION 窗口约束的是**相机相对机身的
+        //    FLU 俯仰** (过天顶连续); 边界经安装换算到关节域, 两种安装描述同一个指向范围。
+        auto aligned_config = xfrobot::GimbalConfig::fromParameters(*make_node({1, 0, 0, 0, 1, 0, 0, 0, 1}));
+        auto upright_config = mounted_config;
+        for (auto *config : {&aligned_config, &upright_config})
+        {
+            config->pitch.min_deg = -110;
+            config->pitch.max_deg = 110;
+            config->pitch_mission_min_deg = -20;
+            config->pitch_mission_max_deg = 70;
+        }
+        require(std::abs(aligned_config.mountBoresightElevationDeg()) < 1e-9,
+                "identity mount: boresight elevation at joint zero must be 0");
+        require(std::abs(aligned_config.missionJointMinDeg() - 20) < 1e-9 && std::abs(aligned_config.missionJointMaxDeg() - 110) < 1e-9,
+                "identity mount: window -20/70 must stay joint [20, 110]");
+        require(std::abs(upright_config.missionJointMinDeg() + 70) < 1e-9 && std::abs(upright_config.missionJointMaxDeg() - 20) < 1e-9,
+                "upright mount: window -20/70 must be joint [-70, 20] (20 deg above the nose to 20 deg past the zenith)");
+        // 关节 -> 光轴仰角要经实际运动学链 (mount * Ry(-joint)) 来验, 不能拿两个换算函数互相比
+        // (那对任何 δ 都恒等, 评审指出原断言不可能失败): ROS 相对俯仰 p 对应的关节, 在链里
+        // 给出的光轴高出机头的仰角必须是 -p
+        for (const double ros_pitch : {-110.0, -90.0, -45.0, -20.0})
+            for (const auto *config : {&aligned_config, &upright_config})
+            {
+                const double joint = config->pitchJointForRosPitch(ros_pitch);
+                const auto pose = apm_bridge::gimbalCameraToWorld(
+                    tf2::Quaternion(0, 0, 0, 1), {0, joint * M_PI / 180, 0}, {false, true, false}, config->mount);
+                const auto boresight = tf2::quatRotate(pose, tf2::Vector3(1, 0, 0));
+                require(std::abs(boresight.y()) < 1e-9 &&
+                        std::abs(std::atan2(boresight.z(), boresight.x()) * 180 / M_PI + ros_pitch) < 1e-9,
+                        "the joint a ROS pitch maps to must put the boresight at that elevation above the nose (kinematic chain)");
+            }
+        // AIM: 同一个机身相对指向 (光轴高出机头 80°), 关节 80° 对 -10°
+        aligned_config.pitch_aim_deg = upright_config.pitch_aim_deg = 10;
+        require(std::abs(aligned_config.aimTargetDegrees()[1] - 80) < 1e-9 && std::abs(upright_config.aimTargetDegrees()[1] - 80) < 1e-9,
+                "AIM must be the camera's pitch relative to the body whatever the mount");
+        require(std::abs(aligned_config.pitchJointForRosPitch(-80) - 80) < 1e-9 &&
+                std::abs(upright_config.pitchJointForRosPitch(-80) + 10) < 1e-9,
+                "AIM joint must be 80 deg for identity and -10 deg for the upright mount");
+        // 机械行程在关节域钳制: 立装 + 前向行程 -40° => 光轴最多低头到机头上方 50°
+        upright_config.pitch.min_deg = -40;
+        upright_config.pitch_aim_deg = 30;    // 光轴高出机头 60°: 关节 -30°, 行程内
+        require(std::abs(upright_config.aimTargetDegrees()[1] - 60) < 1e-9, "AIM inside travel must not be limited");
+        upright_config.pitch_aim_deg = 50;    // 高出机头 40°: 要关节 -50°, 钳到 -40° => 机头上方 50°
+        require(std::abs(upright_config.aimTargetDegrees()[1] - 50) < 1e-9,
+                "upright mount: the AIM travel clamp must act in the joint domain (edge)");
+        upright_config.pitch_aim_deg = 80;    // 高出机头 10°: 要关节 -80°, 同样钳到机头上方 50°
+        require(std::abs(upright_config.aimTargetDegrees()[1] - 50) < 1e-9,
+                "upright mount: the AIM travel clamp must act in the joint domain (limited to 50 deg above the nose)");
+        require(std::abs(upright_config.missionJointMinDeg() + 40) < 1e-9 && std::abs(upright_config.missionJointMaxDeg() - 20) < 1e-9,
+                "upright mount: the window must be intersected with travel in the joint domain");
+        // 窗口与行程是否相交取决于安装: ROS 窗口 [80°, 100°] 在恒等安装下是关节 [-100°, -80°]
+        // (在行程 ±110° 内), 在立装下是关节 [-190°, -170°], 与行程不相交 => 拒绝启动
+        const auto window_node = [&](const std::vector<double> &matrix, double mission_min, double mission_max) {
+            rclcpp::NodeOptions options;
+            options.parameter_overrides({rclcpp::Parameter("gimbal.mount_rotation", matrix),
+                                         rclcpp::Parameter("gimbal.pitch_travel_min", -110.0),
+                                         rclcpp::Parameter("gimbal.pitch_travel_max", 110.0),
+                                         rclcpp::Parameter("gimbal.pitch_mission_min", mission_min),
+                                         rclcpp::Parameter("gimbal.pitch_mission_max", mission_max)});
+            return std::make_shared<rclcpp::Node>("mount_window_test", options);
+        };
+        (void)xfrobot::GimbalConfig::fromParameters(*window_node({1, 0, 0, 0, 1, 0, 0, 0, 1}, 170.0, 190.0));
+        bool rejected = false;
+        try { (void)xfrobot::GimbalConfig::fromParameters(*window_node(valid, 170.0, 190.0)); }
+        catch (const std::invalid_argument &) { rejected = true; }
+        require(rejected, "window outside travel under the upright mount was accepted");
+        // 把立装矩阵按 FRD 写反号 [0,0,1; 0,1,0; -1,0,0] (运动学头文件旧注释的坐标系): 零位光轴
+        // 朝机身上方在 FLU 里才是这个矩阵的反号 —— 这里零位朝下, 窗口 -20/70 换算成关节
+        // [110, 200], 与行程 ±110° 的交集是空集 [110, 110] => 拒绝启动 (此前 lo == hi 让门控
+        // 条件 limit_lo < limit_hi 恒假, 窗口被静默关闭)
+        rejected = false;
+        try { (void)xfrobot::GimbalConfig::fromParameters(*window_node({0, 0, 1, 0, 1, 0, -1, 0, 0}, -20.0, 70.0)); }
+        catch (const std::invalid_argument &) { rejected = true; }
+        require(rejected, "a MISSION window whose joint bounds do not overlap the travel was accepted (gate silently disabled)");
+        std::cout << "PASS: mount rotation identity default, round-trips, composition invariant, "
+                     "parameter validation and mount-aware AIM/MISSION window bounds\n";
     }
 
     void boresightElevation()
@@ -644,38 +743,209 @@ namespace
 
     void missionPitchWindow()
     {
-        SerialGimbalSimulator simulator;
-        auto config = xfrobot::GimbalConfig::defaultsFor(xfrobot::GimbalModel::C20S);
-        config.pitch.min_deg = -120;
-        config.pitch.max_deg = 120;
-        // ROS 域窗口 [-90+20, -90+40] = [-70°, -50°] => 抬头域关节窗口 [50, 70]。
-        config.pitch_mission_min_deg = 20;
-        config.pitch_mission_max_deg = 40;
-        xfrobot::GimbalControl gimbal(simulator.pty.port, config);
-        gimbal.setMode(apm_bridge::GimbalMode::MISSION);
-        gimbal.start();
-        auto drive = [&](int milliseconds, double joint_deg, double los_pitch) {
+        // 窗口语义 (用户 2026-12-14): 跟踪中相机相对机身的 FLU 俯仰限制在
+        // [-90+min, -90+max] 内, min=20/max=40 即 [-70°, -50°] (光轴高出机头 50°..70°)。
+        // 门控在关节域执行, 边界经安装换算: 恒等安装关节 [50, 70]; 真机立装 (关节零位光轴
+        // 朝天, 光轴仰角 = 关节 + 90°) 关节 [-40, -20]。两种安装下同一组 LOS 输入必须得到
+        // 同样的门控结果 —— 2026-12-14 之前边界不随安装平移, 立装下 AIM 关节 -10 落在窗口
+        // 之外, 目标在画面下方的修正全被置零 (真机台架复现)。
+        const auto run = [&](const char *label, const tf2::Matrix3x3 &mount_matrix,
+                             double boresight_at_zero) {
+            SerialGimbalSimulator simulator;
+            auto config = xfrobot::GimbalConfig::defaultsFor(xfrobot::GimbalModel::C20S);
+            config.pitch.min_deg = -120;
+            config.pitch.max_deg = 120;
+            config.pitch_mission_min_deg = 20;
+            config.pitch_mission_max_deg = 40;
+            mount_matrix.getRotation(config.mount);
+            config.mount.normalize();
+            const double lower = 50 - boresight_at_zero, upper = 70 - boresight_at_zero;
+            if (!(std::abs(config.mountBoresightElevationDeg() - boresight_at_zero) < 1e-9 &&
+                  std::abs(config.missionJointMinDeg() - lower) < 1e-9 &&
+                  std::abs(config.missionJointMaxDeg() - upper) < 1e-9))
+                throw std::runtime_error(std::string(label) + ": window bounds were not converted through the mount");
+            xfrobot::GimbalControl gimbal(simulator.pty.port, config);
+            gimbal.setMode(apm_bridge::GimbalMode::MISSION);
+            gimbal.start();
+            auto drive = [&](int milliseconds, double joint_deg, double los_pitch) {
+                simulator.reply.cam_angle[0] = 0;
+                // 机身水平: 云台 IMU 俯仰 = 关节 + 关节零位光轴仰角 (立装台架实测 80° ↔ -10°)
+                simulator.reply.cam_angle[1] = static_cast<int16_t>(std::lround((joint_deg + boresight_at_zero) * 100));
+                simulator.reply.mtr_angle[0] = static_cast<int16_t>(-joint_deg * 100); // 编码器低头正
+                gimbal.updateTargetLos({true, los_pitch, 0, 0, 0});
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(milliseconds);
+                while (std::chrono::steady_clock::now() < deadline)
+                {
+                    simulator.service();
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }
+            };
+            const auto check = [&](bool condition, const std::string &what) {
+                if (!condition)
+                    throw std::runtime_error(std::string(label) + ": " + what);
+            };
+            drive(500, (lower + upper) / 2, 0.2);
+            check(simulator.control.gbc[1].op_value < 0, "window interior: LOS down drives pitch down");
+            // 边界外半度 (窗口边界经安装换算, 带浮点误差; 恰在边界上的比较不是被测行为)
+            drive(500, lower - 0.5, 0.2);
+            check(simulator.control.gbc[1].op_value == 0, "lower mission bound blocks outward motion");
+            drive(500, lower - 0.5, -0.2);
+            check(simulator.control.gbc[1].op_value > 0, "lower mission bound allows inward motion");
+            drive(500, upper + 0.5, -0.2);
+            check(simulator.control.gbc[1].op_value == 0, "upper mission bound blocks outward motion");
+            drive(500, upper + 0.5, 0.2);
+            check(simulator.control.gbc[1].op_value < 0, "upper mission bound allows inward motion");
+            gimbal.stop();
+        };
+        run("identity mount", tf2::Matrix3x3(1, 0, 0, 0, 1, 0, 0, 0, 1), 0.0);
+        run("upright mount", tf2::Matrix3x3(0, 0, -1, 0, 1, 0, 1, 0, 0), 90.0);
+        std::cout << "PASS: MISSION pitch window gates on the body-relative pitch through the mount "
+                     "(identity and upright), inward allowed\n";
+    }
+
+    void aimAngleWrap()
+    {
+        // cam_angle 在 ±180° 回绕 (2026-12-14 真机台架: 关节 +117.6° 时云台 IMU 俯仰读 -147.6°,
+        // 即连续 212°)。AIM 按 cam 域原差算成 80 - (-147.6) = +228°, "继续向上"的指令被行程门
+        // 置零 —— 相机停在过顶位置再也回不来。turnToward 在两个候选方向里取既在行程内又短的。
+        // (pitch_aim, 机身抬头角, 反馈 cam, 反馈关节) -> 相机必须到的 (cam, 关节):
+        struct Case { double pitch_aim, nose_up, cam, joint, expect_cam, expect_joint; const char *what; };
+        const std::vector<Case> cases = {
+            // 台架上的卡死状态: 目标 80°, 回程是短的一侧 (cam 向下 132°; 关节从上限外 7.6° 处
+            // 回到 117.6 - 132.35 = -14.75, 假云台保持 cam 与关节的对应关系)
+            {10, 0, -147.65, 117.6, 80, -14.75, "past the upper stop: AIM turns back the short way"},
+            // 最短转向会带出机械行程时取另一侧: 目标 -4° (机头低头 84°), 相机 178° (关节 88°)。
+            // 向上 178° 要关节 266° (不可能); 必须向下绕 182° 到 -4° (关节 -94°)
+            {10, -84, 178, 88, -4, -94, "the short way leaves the travel: the long way round"},
+            // 上行程门上的死角 (2026-12-14 评审): 关节 +110°, cam 回绕成 -160°, 目标 15°
+            // (pitch_aim 75)。原差 +175° 不足半圈, 但向上穿出限位 —— 要绕另一侧 (-185°)
+            {75, 0, -160, 110, 15, -75, "on the upper stop with the raw error under half a turn: still the long way"},
+        };
+        for (const auto &c : cases)
+        {
+            SerialGimbalSimulator simulator;
+            auto config = xfrobot::GimbalConfig::defaultsFor(xfrobot::GimbalModel::C20S);
+            config.pitch.min_deg = -110;
+            config.pitch.max_deg = 110;
+            config.pitch_aim_deg = static_cast<float>(c.pitch_aim);   // 目标 = 90 - pitch_aim + 机身仰角
+            config.tracking.max_rate_dps = 140;                      // AIM 速率上限: 185° 的回程约 1.7 s
+            config.tracking.max_accel_dps2 = 600;
+            xfrobot::GimbalControl gimbal(simulator.pty.port, config);
+            gimbal.setMode(apm_bridge::GimbalMode::AIM);
+            gimbal.start();
+            auto imu = vehicle(0);
+            imu.orientation = tf2::toMsg(tf2::Quaternion(tf2::Vector3(0, 1, 0), -c.nose_up * M_PI / 180));
+            gimbal.updateVehicleState(imu, 9.80665);
+            double cam = c.cam, joint = c.joint;
+            auto stamp = std::chrono::steady_clock::now();
+            auto drive = [&](int milliseconds) {
+                const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(milliseconds);
+                while (std::chrono::steady_clock::now() < end)
+                {
+                    simulator.service();
+                    const auto &pitch = simulator.control.gbc[1];
+                    const auto now = std::chrono::steady_clock::now();
+                    const double dt = std::chrono::duration<double>(now - stamp).count();
+                    if (simulator.control.cmd.value == 4 && pitch.op_type == 2)
+                    {
+                        // 真实角速度 op (0.1deg/s) 积分进姿态与关节; 姿态在 ±180° 回绕, 关节受机械行程
+                        const double step = pitch.op_value * 0.1 * std::min(dt, 0.05);
+                        cam = std::remainder(cam + step, 360.0);
+                        // 机械行程只拦继续朝外的运动 (起始关节可在 +110° 之外, 回程必须放行)
+                        joint += step;
+                        if (step > 0 && joint > config.pitch.max_deg)
+                            joint = config.pitch.max_deg;
+                        if (step < 0 && joint < config.pitch.min_deg)
+                            joint = config.pitch.min_deg;
+                        simulator.reply.cam_angle[1] = static_cast<int16_t>(std::lround(cam * 100));
+                        simulator.reply.mtr_angle[0] = static_cast<int16_t>(-std::lround(joint * 100));
+                    }
+                    stamp = now;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }
+            };
+            simulator.reply.cam_angle[1] = static_cast<int16_t>(std::lround(c.cam * 100));
+            simulator.reply.mtr_angle[0] = static_cast<int16_t>(std::lround(-c.joint * 100));
+            drive(300);
+            require(simulator.control.gbc[1].op_type == 2 && simulator.control.gbc[1].op_value < 0, c.what);
+            drive(3000);
+            const bool there = std::abs(cam - c.expect_cam) < 1 && std::abs(joint - c.expect_joint) < 2;
+            gimbal.stop();
+            require(there, c.what);
+        }
+        std::cout << "PASS: AIM error wraps at the cam_angle +-180 deg wrap and recovers from past the zenith\n";
+    }
+
+    void horizonTravelLimit()
+    {
+        // HORIZON 只受机械行程限制 (2026-12-14; 此前 C20S 分支没有任何行程处理, 期望够不着时
+        // 一直顶在行程门上)。LOCK+角度的期望是云台 IMU 俯仰; 关节 = cam − δ − 机身仰角
+        // (δ = mountBoresightElevationDeg: 恒等 0°, 立装 90°)。期望钳到
+        // [min + δ + 机身仰角, max + δ + 机身仰角]; 编码器已在限位而期望更靠外时保持当前姿态。
+        // 每个用例: (安装, 行程 min/max, pitch_hold, 机身抬头角, 反馈关节, 反馈 cam) -> 期望指令
+        struct Case
+        {
+            const char *what;
+            bool upright;
+            double travel_min, travel_max, pitch_hold, nose_up, joint, cam;
+            bool expect_angle;
+            double expect_deg;
+        };
+        const std::vector<Case> cases = {
+            // 立装, 行程 ±110, pitch_hold 0 (水平)
+            {"level body: joint -90 is inside travel, hold level", true, -110, 110, 0, 0, -90, 0, true, 0},
+            {"nose-down 48 (launcher): joint -42 inside travel, hold level", true, -110, 110, 0, -48, -42, 0, true, 0},
+            {"nose-up 40: joint -130 is beyond the forward stop, stop at +20 (joint -110)", true, -110, 110, 0, 40, -100, 30, true, 20},
+            {"at the forward stop, setpoint still beyond it (attitudes disagree by 4 deg): hold", true, -110, 110, 0, 40, -110, 24, false, 0},
+            {"at the forward stop, setpoint inward again: angle control resumes", true, -110, 110, 0, 40, -110, 18, true, 20},
+            // 立装, 机尾侧行程只有 60: 低头 80 时上限 = 60 + 90 − 80 = +70, pitch_hold 90 被钳到 70
+            {"tail stop: pitch_hold 90 clamped to +70", true, -110, 60, 90, -80, 20, 20, true, 70},
+            // 恒等安装: 机身水平时关节 0, 行程内; 抬头 40 且前向行程只有 -35: 钳到 −35 + 0 + 40 = +5
+            {"identity mount, level body: hold level", false, -35, 110, 0, 0, 0, 0, true, 0},
+            {"identity mount, nose-up 40 with a -35 forward stop: clamped to +5", false, -35, 110, 0, 40, -30, 8, true, 5},
+            // 机尾限位: 上限 = 60 + 90 − 80 = +70°, 编码器已在 +60°, 期望 (70°) 还在 cam (66°) 的外侧 → 保持
+            {"tail stop with the setpoint still beyond it (attitudes disagree by 4 deg): hold",
+             true, -110, 60, 90, -80, 60, 66, false, 0},
+            // 停在过顶位置 (关节 +100°, cam 回绕成 −170°): LOCK+角度伺服会从近的一侧转 (穿出上
+            // 行程门后被保持) —— 改发速率指令绕另一侧回来 (增益 8/s, 上限 140°/s)
+            {"parked past the zenith (cam wrapped): rate command back the long way",
+             true, -110, 110, 0, 0, 100, -170, false, -140},
+        };
+        for (const auto &c : cases)
+        {
+            SerialGimbalSimulator simulator;
+            auto config = xfrobot::GimbalConfig::defaultsFor(xfrobot::GimbalModel::C20S);
+            config.pitch.min_deg = static_cast<float>(c.travel_min);
+            config.pitch.max_deg = static_cast<float>(c.travel_max);
+            config.pitch_hold_deg = static_cast<float>(c.pitch_hold);
+            config.tracking.max_rate_dps = 140;
+            config.tracking.max_accel_dps2 = 600;
+            if (c.upright)
+                tf2::Matrix3x3(0, 0, -1, 0, 1, 0, 1, 0, 0).getRotation(config.mount), config.mount.normalize();
+            xfrobot::GimbalControl gimbal(simulator.pty.port, config);
+            gimbal.setMode(apm_bridge::GimbalMode::HORIZON);
+            gimbal.start();
+            auto imu = vehicle(0);
+            imu.orientation = tf2::toMsg(tf2::Quaternion(tf2::Vector3(0, 1, 0), -c.nose_up * M_PI / 180)); // FLU: nose-up = negative pitch
+            gimbal.updateVehicleState(imu, 9.80665);
             simulator.reply.cam_angle[0] = 0;
-            simulator.reply.cam_angle[1] = static_cast<int16_t>(joint_deg * 100); // 机身水平: 姿态≈关节
-            simulator.reply.mtr_angle[0] = static_cast<int16_t>(-joint_deg * 100); // 编码器低头正
-            gimbal.updateTargetLos({true, los_pitch, 0, 0, 0});
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(milliseconds);
+            simulator.reply.cam_angle[1] = static_cast<int16_t>(std::lround(c.cam * 100));
+            simulator.reply.mtr_angle[0] = static_cast<int16_t>(std::lround(-c.joint * 100));
+            // 最长的移动 50° (限速 140°/s、限加速度 600°/s²) 约 0.7 s
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
             while (std::chrono::steady_clock::now() < deadline)
             {
                 simulator.service();
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
             }
-        };
-        drive(500, 60, 0.2);
-        require(simulator.control.gbc[1].op_value < 0, "window interior: LOS down drives pitch down");
-        drive(500, 50, 0.2);
-        require(simulator.control.gbc[1].op_value == 0, "lower mission bound blocks outward motion");
-        drive(500, 50, -0.2);
-        require(simulator.control.gbc[1].op_value > 0, "lower mission bound allows inward motion");
-        drive(500, 70, -0.2);
-        require(simulator.control.gbc[1].op_value == 0, "upper mission bound blocks outward motion");
-        gimbal.stop();
-        std::cout << "PASS: MISSION pitch window gates at 90-min/max (joint domain), inward allowed\n";
+            const auto &pitch = simulator.control.gbc[1];
+            const bool angle = pitch.op_type == 0;
+            const double degrees = pitch.op_value * (angle ? .01 : .1);
+            const bool ok = angle == c.expect_angle && std::abs(degrees - c.expect_deg) < .05;
+            gimbal.stop();
+            require(ok, c.what);
+        }
+        std::cout << "PASS: C20S HORIZON is limited by the mechanical travel only (setpoint clamped to the reachable pitch, hold at a stop)\n";
     }
 
     void serialReconnect()
@@ -1335,6 +1605,170 @@ namespace
         require(std::abs(pole_error) < .03, "C20S body-Z AIM falsely triggered inverted-roll protection");
         pole_gimbal->stop();
 
+        // The vehicle's installation (2026-12-14): the C20S is mounted upright, joint zero = camera
+        // along body +Z. AIM is the same body-relative pose as above (joint -10 instead of 80), and
+        // the MISSION window is the camera's pitch relative to the body, so its joint bounds shift
+        // with the mount and a target below the AIM line is centred. With the bounds left
+        // unshifted, joint -10 sat below the lower bound 20 and every correction toward the target
+        // was zeroed (reproduced on the real gimbal the same day).
+        Capture upright_capture;
+        options.parameter_overrides({rclcpp::Parameter("airsim.enabled", true),
+                                     rclcpp::Parameter("airsim.port", static_cast<int64_t>(server.port())),
+                                     rclcpp::Parameter("airsim.vehicle_name", "TestVehicle"),
+                                     rclcpp::Parameter("gimbal.model", "C20S"),
+                                     rclcpp::Parameter("gimbal.pitch_aim", 10.0),
+                                     rclcpp::Parameter("gimbal.pitch_hold", -7.0),
+                                     rclcpp::Parameter("gimbal.pitch_travel_min", -110.0),
+                                     rclcpp::Parameter("gimbal.pitch_travel_max", 110.0),
+                                     rclcpp::Parameter("gimbal.pitch_mission_min", -20.0),
+                                     rclcpp::Parameter("gimbal.pitch_mission_max", 70.0),
+                                     rclcpp::Parameter("gimbal.tracking_max_rate", 140.0),
+                                     rclcpp::Parameter("gimbal.tracking_max_accel", 600.0),
+                                     rclcpp::Parameter("gimbal.roll_hold_enter", 75.0),
+                                     rclcpp::Parameter("gimbal.roll_hold_exit", 70.0),
+                                     rclcpp::Parameter("gimbal.mount_rotation",
+                                         std::vector<double>{0, 0, -1, 0, 1, 0, 1, 0, 0})});
+        auto upright_node = std::make_shared<rclcpp::Node>("gimbal_c20s_upright_test", options);
+        upright_node->declare_parameter<bool>("airsim.enabled", false);
+        auto upright_gimbal = apm_bridge::createGimbal(*upright_node,
+            [&](auto msg) { upright_capture.receive(std::move(msg)); });
+        upright_gimbal->setMode(apm_bridge::GimbalMode::AIM);
+        upright_gimbal->start();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1800));
+        {
+            std::lock_guard<std::mutex> lock(rpc_mutex);
+            // the mount relabels the joint (-10 instead of 80); it must not be multiplied into the
+            // AIM pose itself (that pointed the camera 170 deg above the nose on 2026-11-13)
+            const tf2::Quaternion desired(tf2::Vector3(0, 1, 0), 80 * M_PI / 180);
+            require(std::abs(camera_relative.dot(desired)) > .999999,
+                    "upright mount: AIM must stay the body-relative pose (mount must not rotate the AIM target)");
+        }
+        tf2::Quaternion upright_camera, aim_camera;
+        tf2::fromMsg(upright_capture.last().orientation, aim_camera);   // the AIM line, in the world
+        const auto upright_target = tf2::quatRotate(aim_camera, tf2::Vector3(std::cos(.2), 0, -std::sin(.2)));
+        upright_gimbal->setMode(apm_bridge::GimbalMode::MISSION);
+        const auto upright_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2500);
+        double upright_error = 0;
+        while (std::chrono::steady_clock::now() < upright_deadline)
+        {
+            tf2::fromMsg(upright_capture.last().orientation, upright_camera);
+            const auto ray = tf2::quatRotate(upright_camera.inverse(), upright_target);
+            upright_error = std::atan2(-ray.z(), std::hypot(ray.x(), ray.y()));
+            upright_gimbal->updateTargetLos({true, upright_error, 0, 0, 0});
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        require(std::abs(upright_error) < .03,
+                "upright mount: MISSION did not centre a target below the AIM line (window bounds not shifted with the mount)");
+        // ...and the shifted window still bounds the joint: -20/70 is 20 deg above the nose to 20 deg
+        // past the zenith, i.e. joint [-70, 20] here, 30 deg above the AIM line. A target 40 deg
+        // (0.7 rad) above the AIM line asks for joint 30; the camera must stop 30 deg up, 10 deg short.
+        const auto high_target = tf2::quatRotate(aim_camera, tf2::Vector3(std::cos(.7), 0, std::sin(.7)));
+        const auto high_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2500);
+        double high_error = 0;
+        while (std::chrono::steady_clock::now() < high_deadline)
+        {
+            tf2::fromMsg(upright_capture.last().orientation, upright_camera);
+            const auto ray = tf2::quatRotate(upright_camera.inverse(), high_target);
+            high_error = std::atan2(-ray.z(), std::hypot(ray.x(), ray.y()));
+            upright_gimbal->updateTargetLos({true, high_error, 0, 0, 0});
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        require(std::abs(high_error + (.7 - 30 * M_PI / 180)) < .02,
+                "upright mount: MISSION window must stop the joint at 20 deg (20 deg past the zenith) for this mount");
+        // ...and when that engagement ends in flight the selector hands the camera to HORIZON parked
+        // 20 deg past the world zenith. The latch keys on the vehicle's quantity, the tilt of the
+        // pitch axis from horizontal (vendor cam_angle[0]); fed with the ZYX Euler roll of the camera
+        // attitude it folded to 180 deg there and HORIZON held the camera overhead instead of
+        // levelling it (2026-12-14; the real gimbal reports the base's -4 deg of roll at 95 and
+        // 110 deg of pitch). That latch is a BAND on the tilt (75 deg in, 70 deg out, as both
+        // parameter files fly it): on a level-pitch airframe, 75..110 deg of bank. Inside the band
+        // HORIZON holds; past it the pitch axis is coming back to horizontal (the airframe is
+        // getting inverted) and HORIZON levels again.
+        const auto level_horizon = [&](const char *what) {
+            tf2::fromMsg(upright_capture.last().orientation, upright_camera);
+            double r, p, y;
+            tf2::Matrix3x3(upright_camera).getRPY(r, p, y);
+            // pitch_hold -7: the optical axis 7 deg below the horizon (tf2 pitch +7)
+            require(std::abs(r) < 1e-3 && std::abs(p - 7 * M_PI / 180) < 1e-3, what);
+        };
+        // The pitch joint the simulator currently holds. On the upright mount the camera's pose
+        // relative to the airframe (FRD, as the fake simulator stores it) is a rotation about Y by
+        // 90 + joint; level with pitch_hold -7 is joint -97.
+        const auto relative_joint = [&]() {
+            std::lock_guard<std::mutex> lock(rpc_mutex);
+            const tf2::Matrix3x3 relative(camera_relative);
+            return std::atan2(relative[0][2], relative[0][0]) * 180 / M_PI - 90;
+        };
+        const auto set_airframe = [&](double roll, double pitch) {
+            std::lock_guard<std::mutex> lock(rpc_mutex);
+            body_ned.setRPY(roll, pitch, .4);
+        };
+        set_airframe(0, 0);
+        upright_gimbal->setMode(apm_bridge::GimbalMode::HORIZON);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+        level_horizon("upright mount: HORIZON must level a camera parked past the zenith (false roll protection)");
+        require(std::abs(relative_joint() + 97) < .5, "upright mount: HORIZON did not put the joint at -97 (level)");
+        // 80 deg of pitch-axis tilt: latched. The camera keeps the pose it had relative to the
+        // airframe (the fake carries it along with the roll), joint -97. An unprotected single axis
+        // is driven to joint about -89 by the horizon target projected on its axis.
+        set_airframe(100 * M_PI / 180, 0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+        require(std::abs(relative_joint() + 97) < .5,
+                "upright mount: HORIZON roll protection must still hold the camera at 80 deg of pitch-axis tilt");
+        // 60 deg of tilt: released. The old input (the ZYX roll of the camera attitude, 120 deg
+        // here) stayed latched to 180 deg of bank; the vehicle's quantity lets the single axis
+        // level again: joint about -86.5, the optical axis about 1.8 deg below the horizon.
+        set_airframe(120 * M_PI / 180, 0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+        tf2::fromMsg(upright_capture.last().orientation, upright_camera);
+        const auto released_axis = tf2::quatRotate(upright_camera, tf2::Vector3(1, 0, 0));
+        require(relative_joint() < -85 && relative_joint() > -88.5 &&
+                    std::abs(std::asin(std::max(-1.0, std::min(1.0, released_axis.z()))) + 1.75 * M_PI / 180) < 1.5 * M_PI / 180,
+                "upright mount: HORIZON must level again at 60 deg of pitch-axis tilt (the latch is a band on the tilt)");
+        set_airframe(0, .2);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+        level_horizon("upright mount: HORIZON must stabilise again once the bank comes off");
+
+        // MISSION keys its latch on the same tilt. It used to key on the bank about the body's
+        // longitudinal axis, which stays past the threshold while the airframe is inverted. With
+        // a target 8.6 deg above the optical axis (a negative pitch error: the camera starts 7 deg
+        // below the horizon, below the MISSION window, which only lets it move up): track with the
+        // axis level, hold at 85 deg of tilt, track again at 65 deg.
+        set_airframe(0, 0);
+        upright_gimbal->setMode(apm_bridge::GimbalMode::MISSION);
+        const auto feed = [&](double seconds) {
+            const auto until = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds);
+            while (std::chrono::steady_clock::now() < until)
+            {
+                upright_gimbal->updateTargetLos({true, -.15, 0, 0, 0});
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+        };
+        const auto world_attitude = [&]() {
+            tf2::fromMsg(upright_capture.last().orientation, upright_camera);
+            return upright_camera;
+        };
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        auto before = world_attitude();
+        feed(.6);
+        require(before.angleShortestPath(world_attitude()) > 3 * M_PI / 180,
+                "upright mount: MISSION did not track with the pitch axis level");
+        set_airframe(85 * M_PI / 180, 0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        before = world_attitude();
+        feed(.6);
+        require(before.angleShortestPath(world_attitude()) < .5 * M_PI / 180,
+                "upright mount: MISSION must hold at 85 deg of pitch-axis tilt (single-axis roll protection)");
+        set_airframe(115 * M_PI / 180, 0);
+        // the fake carries the camera along with every airframe step, latched or not: compare
+        // against the attitude AFTER the step, so only the response to the target counts
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        before = world_attitude();
+        feed(.8);
+        require(before.angleShortestPath(world_attitude()) > 3 * M_PI / 180,
+                "upright mount: MISSION must track again at 65 deg of pitch-axis tilt");
+        upright_gimbal->stop();
+
         const tf2::Matrix3x3 ned_to_enu(0, 1, 0, 1, 0, 0, 0, 0, -1);
         const tf2::Matrix3x3 flu_to_frd(1, 0, 0, 0, -1, 0, 0, 0, -1);
         {
@@ -1726,7 +2160,6 @@ int main(int argc, char **argv)
         hardwareBackend();
         homeOnConnect();
         serialAngleTransitions();
-        missionPitchWindow();
         serialReconnect();
 #ifdef APM_BRIDGE_AIRSIM
         airsimTransitionRates();
@@ -1736,6 +2169,11 @@ int main(int argc, char **argv)
         // 保持敏感测试的前置时序与提交基线一致。
         boresightElevation();
         airsimBackend();
+        // 2026-12-14 新增的三个串口闭环 (共约 30 s) 放在最后: airsimTransitionRates 对它前面的
+        // 墙钟占用敏感 (见上), 不去改变它的前置时序; 这三个各自建 PTY, 不依赖顺序。
+        missionPitchWindow();
+        aimAngleWrap();
+        horizonTravelLimit();
         rclcpp::shutdown();
         return 0;
     }

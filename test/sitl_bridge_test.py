@@ -158,7 +158,7 @@ def test_landed_state_profiles_match_the_unit_test():
     assert simulator == {"airborne_altitude": 0.5, "landing_altitude": 0.3, "takeoff_confirm_time": 0.5,
                          "landing_confirm_time": 1.0, "altitude_ema_window": 100, "vertical_speed_window": 0.3}
     vehicle = landed("custom_link_parameters.yaml")
-    assert vehicle == {"airborne_altitude": 0.5, "landing_altitude": 0.2, "takeoff_confirm_time": 0.5,
+    assert vehicle == {"airborne_altitude": 2.5, "landing_altitude": 0.2, "takeoff_confirm_time": 0.5,
                        "landing_confirm_time": 1.0, "ground_reference_from_disarmed": True,
                        "altitude_ema_window": 20, "vertical_speed_window": 0.3}
     # the types the node declares: an int window, a double span, a bool switch
