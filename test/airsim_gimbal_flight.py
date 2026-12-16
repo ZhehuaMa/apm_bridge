@@ -337,8 +337,10 @@ def run_flight(client, node, output, args):
                 raise AssertionError("MISSION failed zero-pitch target centering")
             if args.model == "C200T" and metric["los_yaw_error_p95_deg"] > 2:
                 raise AssertionError("MISSION failed horizontal target centering")
-            if max(metric["whole_stage_pitch_rate_p99_dps"], metric["whole_stage_yaw_rate_p99_dps"]) > 35:
-                raise AssertionError("MISSION camera motion exceeded the 30 deg/s limit plus 5 deg/s observation allowance")
+            if max(metric["whole_stage_pitch_rate_p99_dps"], metric["whole_stage_yaw_rate_p99_dps"]) > \
+                    report["thresholds"]["mission_camera_pitch_rate_p99_dps"]:
+                raise AssertionError(f"MISSION camera motion exceeded the configured {report['tracking_max_rate_dps']:g} deg/s "
+                                     "limit plus 5 deg/s observation allowance")
         response = client.simGetImages(
             [airsim.ImageRequest("0", airsim.ImageType.Scene, False, False)], vehicle_name="Copter")[0]
         if not response.image_data_uint8:
@@ -375,10 +377,11 @@ def run_flight(client, node, output, args):
             raise RuntimeError("Bridge parameter service unavailable")
         future = parameters.get_parameters(["airsim.enabled", "link.transport", "gimbal_port", "gimbal.model",
                                              "gimbal.pitch_hold", "mass", "gravity_const",
-                                             "gimbal.pitch_aim", "gimbal.pitch_travel_min", "gimbal.pitch_travel_max"])
+                                             "gimbal.pitch_aim", "gimbal.pitch_travel_min", "gimbal.pitch_travel_max",
+                                             "gimbal.mount_rotation", "gimbal.tracking_max_rate"])
         wait_until(future.done, node, 5, "Bridge parameter query timed out")
         result = future.result()
-        if result is None or len(result.values) != 10:
+        if result is None or len(result.values) != 12:
             raise RuntimeError("Bridge returned an invalid parameter response")
         values = result.values
         if not values[0].bool_value or values[1].string_value != "tcp" or values[2].string_value:
@@ -388,8 +391,22 @@ def run_flight(client, node, output, args):
         if not math.isclose(values[7].double_value, args.pitch_aim, abs_tol=1e-5):
             raise RuntimeError("Running pitch_aim differs from the test")
         pitch_min, pitch_max = values[8].double_value, values[9].double_value  # 机械行程(编码器域)
-        # ROS 域期望 = -90 + pitch_aim (向上 = -90°); 关节抬头域目标 = 90 - pitch_aim, 钳制到机械行程。
-        effective_aim = 90 - args.pitch_aim if pitch_min == pitch_max else float(np.clip(90 - args.pitch_aim, pitch_min, pitch_max))
+        # ROS 域期望 = -90 + pitch_aim (向上 = -90°), 期望仰角 (光轴高出机头) = 90 - pitch_aim。行程钳制在
+        # 关节域: 关节目标 = 仰角 - δ (δ = 关节零位光轴仰角, 由安装旋转 atan2(M[2][0], M[0][0]) 得:
+        # 恒等安装 0°, 立装 90°, 与桥 GimbalConfig::mountBoresightElevationDeg() 同式), 钳制后 + δ 换算回仰角
+        # —— 与桥 aimTargetDegrees() 的行程钳制是同一条链 (2026-12-14 之前这里按恒等安装算)。
+        mount = [float(v) for v in values[10].double_array_value]
+        if len(mount) != 9:
+            raise RuntimeError("Bridge gimbal.mount_rotation is not a 9-element matrix")
+        mount_elevation = math.degrees(math.atan2(mount[6], mount[0]))
+        aim_joint = 90 - args.pitch_aim - mount_elevation
+        if pitch_min != pitch_max:
+            aim_joint = float(np.clip(aim_joint, pitch_min, pitch_max))
+        effective_aim = aim_joint + mount_elevation
+        # The MISSION rate criterion follows the profile's per-axis limit (30 deg/s was the node
+        # default when this test was written; the vehicle's loop is 600 deg/s since 2026-12-14).
+        report["thresholds"]["mission_camera_pitch_rate_p99_dps"] = values[11].double_value + 5.0
+        report["tracking_max_rate_dps"] = values[11].double_value
         report["effective_aim_pitch_deg"] = effective_aim
         aim_rotation = Rotation.from_rotvec([0, -math.radians(effective_aim), 0])
         if not math.isclose(values[5].double_value, 2) or not math.isclose(values[6].double_value, 9.80665):
@@ -561,7 +578,17 @@ def main():
         thread.start()
         try:
             # u_idle = SITL firmware motor_idle (collective 0), read like the bridge does
-            model.set_u_idle(pm.fetch_u_idle(node, timeout=20.0))
+            # The bridge answers "link down" until its link to the SITL is up, a few hundred
+            # milliseconds after both start (2026-12-14: the first request came at +0.35 s).
+            idle_deadline = time.monotonic() + 20.0
+            while True:
+                try:
+                    model.set_u_idle(pm.fetch_u_idle(node, timeout=5.0))
+                    break
+                except RuntimeError as exc:
+                    if "link down" not in str(exc) or time.monotonic() > idle_deadline:
+                        raise
+                    time.sleep(0.2)
             run_flight(client, node, args.output, args)
         finally:
             executor.shutdown()

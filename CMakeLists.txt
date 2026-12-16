@@ -165,6 +165,9 @@ if(BUILD_TESTING)
   ament_add_pytest_test(gimbal_protocol_test test/gimbal_pysim_test.py TIMEOUT 45)
   set_tests_properties(gimbal_protocol_test PROPERTIES
     ENVIRONMENT "GIMBAL_SELFTEST=$<TARGET_FILE:gimbal_selftest>")
+  # Parameter files: the MISSION window is the camera's pitch relative to the body in both the
+  # vehicle's and the simulator's profile, and the simulator flies the vehicle's mount.
+  ament_add_pytest_test(gimbal_mount_window_test test/gimbal_mount_window_test.py TIMEOUT 30)
   add_executable(sitl_relay_test
     test/sitl_relay_test.cpp src/custom_link/sitl_transport.cpp
     src/custom_link/transport.cpp src/custom_link/client.cpp)
@@ -179,7 +182,10 @@ if(BUILD_TESTING)
     target_link_libraries(gimbal_interface_test rpc)
   endif()
   add_test(NAME gimbal_interface_test COMMAND gimbal_interface_test)
-  set_tests_properties(gimbal_interface_test PROPERTIES TIMEOUT 60)
+  # About 75 s on the development machine since 2026-12-14 (two-mount MISSION window gate, AIM
+  # angle wrap, HORIZON travel limit, the upright-mount AirSim MISSION case), all of it
+  # wall-clock closed loops.
+  set_tests_properties(gimbal_interface_test PROPERTIES TIMEOUT 180)
   if(APM_BRIDGE_AIRSIM)
     # Its own process: it adds wall-clock, and boresightElevation() in the main run is sensitive
     # to what precedes it.

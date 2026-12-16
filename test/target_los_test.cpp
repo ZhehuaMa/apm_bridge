@@ -1,5 +1,5 @@
-// Target line of sight from a tracked box (include/target_los.h): the port of the vehicle
-// tracker's estimator (drone_tracker src/hybrid_tracker/target_los.h, itself golden-tested
+// Target line of sight from a tracked box (include/target_los.h): the port of drone_tracker's
+// estimator (src/hybrid_tracker/target_los.h, itself golden-tested
 // against airsim_tracker/target_los.py at ab115d8). The golden cases are the tracker's, so that
 // the bridge derives from a box and the nearest /fpv/gimbal sample exactly what the tracker
 // derives from the same box on the vehicle.
