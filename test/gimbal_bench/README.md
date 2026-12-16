@@ -23,8 +23,33 @@
 
 ## `mission_live.py` — MISSION 模式真机验证
 
-真云台 + 真节点 + 假飞控(TCP) + 闭环 LOS 仿真（订阅 /fpv/gimbal 按固定世界目标计算 LOS）。
-场景覆盖：AIM→MISSION 进入、目标收敛（−10°/+20°）、LOS 超时保持、退 MISSION→HORIZON 回平、
-解除武装→AIM。用法：`ROS_DOMAIN_ID=<id> python3 mission_live.py`（云台需在 /dev/ttyUSB1，可改脚本）。
-注意：armed 必须先于 mission 置位（同时置位会因 mission_blocked 锁存而进不了 MISSION——
-真机流程中由拦截器保证此顺序）；假飞控 0x12 的 mode_flags 需带 OFFBOARD 位 (1<<13) 使 rc_manual=false。
+真云台 + 真节点（节点直连云台串口）+ 假飞控(TCP) + 闭环 LOS 仿真（订阅 /fpv/gimbal 按固定世界目标
+计算 LOS，框出图像即不发）。按**立装** C20S 设计（2026-12-14）：AIM 停在机头上方 80°，MISSION 窗口
+`[-90+pitch_mission_min, -90+pitch_mission_max]`（默认 −20/70 = 机头上方 20° 到过顶 20°，经安装换算
+到关节域 [−70°, 20°]）。场景：AIM 基线 → 进 MISSION → 目标在 AIM 线上方 → 目标逐级下移（每级
+≤ 15°、始终在视场内，每一级都要收敛）→ LOS 停发保持 → 退 MISSION 回 AIM → 解除武装。
+
+```
+ROS_DOMAIN_ID=<id> python3 mission_live.py                       # 云台在 /dev/ttyUSB0
+ROS_DOMAIN_ID=<id> python3 mission_live.py --port /dev/ttyUSB1 --targets 88 75 60 45 60
+ROS_DOMAIN_ID=<id> python3 mission_live.py --binary /path/to/custom_link_bridge_node --set gimbal.pitch_mission_max:=0.0
+```
+
+窗口边界没经安装换算的桥（2026-12-14 之前的版本）在 P3 起全部失败：目标在光轴下方时相机不动
+（真机台架实测 97/97 个采样的俯仰指令为 0）。注意：armed 必须先于 mission 置位（同时置位会因
+mission_blocked 锁存而进不了 MISSION——真机流程中由拦截器保证此顺序）；假飞控 0x12 的 mode_flags
+需带 OFFBOARD 位 (1<<13) 使 rc_manual=false；0x10 必须是完整 24 字节帧（节点丢弃短帧）。
+
+## 立装 C20S 台架实测（2026-12-14，fw38，`doc/gimbal_protocol_verified.md` 的补充）
+
+- 关节零位（编码器 0）光轴朝天；抬头正的关节角朝天顶后方（机尾）增大，朝机头一侧为负。
+  云台 IMU 俯仰 ↔ 关节：80° ↔ −12°…−10°，水平 ↔ −96°，过顶 110° ↔ +16°（关节零位处 IMU 读 91°）。
+- **定位要用 LOCK+角度（云台 IMU 俯仰域）或 LOCK+真实角速度**：FPV+角度只有 op=0（回零）有效，
+  非零 op 在天顶附近推不动相机（关节只在 ±1° 内蠕动）。
+- LOCK+真实角速度 5–150°/s：起动延迟 30–80 ms，平均速率偏差 ≤15%，停指令后多余行程 ≤7°；600°/s
+  也执行。云台 IMU 俯仰在 ±180° 回绕（关节 +117.6° 时读 −147.6°）；机尾侧机械行程 ≥ 117.6°。
+- 编码器相对云台 IMU 自稳基准的偏差随角度变：`cam − (90 + 关节)` 在水平 +6.5°、20–70° 为
+  +5…+7.4°、80° 为 +1…+2°、91–95° 约 0°；往返重复性 ≤ 0.5°。哪一侧是非线性的（编码器/传动还是
+  云台 IMU）需要光学基准才能判定。
+- 不要在节点和云台之间接转发行（如 Python pty 中继）：转发卡顿造成的反馈延迟（约 90 ms）会让
+  AIM 速率环（增益 8/s）发散，云台以 600°/s 甩动。
