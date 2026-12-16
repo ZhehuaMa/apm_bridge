@@ -48,6 +48,11 @@ using namespace xfrobot;
 #define COMPOSE_SKEW_DIRECT_MS 5   // 低于此时戳错位直接合成 (旋转误差可忽略)
 #define COMPOSE_SKEW_MAX_MS 100    // 超过此错位不再合成 (前推亦不覆盖)
 
+// 俯仰关节轴与机体 Y 轴的允许夹角 sin(10°): 超过它, "相机相对机身的 FLU 俯仰" 与关节角
+// 不再成线性关系, pitch_aim / MISSION 窗口的安装换算 (mountBoresightElevationDeg) 失去依据。
+#define MOUNT_PITCH_AXIS_TILT_SIN 0.1736481776669303
+#define MOUNT_PITCH_AXIS_COS 0.984807753012208   // cos(10°): 关节轴 (相机图像左方向) 在机体 +Y 上的投影下限
+
 static uint16_t CalculateCrc16(uint8_t *ptr, uint8_t len)
 {
     uint16_t crc = 0;
@@ -127,16 +132,38 @@ double GimbalAxisConfig::constrainDegrees(double angle) const
     return min_deg == max_deg ? angle : std::clamp(angle, double(min_deg), double(max_deg));
 }
 
+double GimbalConfig::mountBoresightElevationDeg() const
+{
+    // mount 的第一列 = 关节零位时的光轴方向 (机体 FLU); 取它在机体 X-Z 平面内的仰角。
+    const tf2::Matrix3x3 m(mount);
+    return std::atan2(m[2][0], m[0][0]) * 180.0 / M_PI;
+}
+
+double GimbalConfig::boresightElevationDeg(double pitch_joint_deg) const
+{
+    return pitch_joint_deg + mountBoresightElevationDeg();
+}
+
+double GimbalConfig::pitchJointForRosPitch(double ros_pitch_deg) const
+{
+    // ROS FLU 相对俯仰 = -(光轴高出机头的仰角); 仰角 = 关节角 + mountBoresightElevationDeg()
+    return -ros_pitch_deg - mountBoresightElevationDeg();
+}
+
 std::array<double, 3> GimbalConfig::aimTargetDegrees() const
 {
     // AIM 相对机身俯仰期望 = -90 + pitch_aim (ROS FLU 域: X 轴向 +Z 旋转为负,
-    // 向上 = -90°)。内部抬头正关节域与其反号, 目标 = 90 - pitch_aim, 再钳制
-    // 到机械行程 (同样在抬头正域)。
+    // 向上 = -90°), 即光轴高出机头 (90 - pitch_aim) 度 —— 相机相对机身的指向, 与
+    // 安装无关。机械行程是关节域的: 期望换算到关节、钳制, 再换回仰角。真机伺服比较的
+    // 是云台 IMU 的绝对俯仰 (该仰角 + 机身仰角, 安装无关); AirSim 后端把这个仰角当
+    // 恒等链的关节, 得到同一个机身相对姿态。
     if (!std::isfinite(pitch_aim_deg) || std::abs(pitch_aim_deg) > 90)
         throw std::invalid_argument("gimbal.pitch_aim must be within [-90,90] degrees; "
                                     "body-relative target is -90 + pitch_aim (ROS FLU, +Z up = -90 deg)");
+    const double joint = pitch.present ?
+        pitch.constrainDegrees(pitchJointForRosPitch(-90.0 + pitch_aim_deg)) : 0.0;
     const std::array<double, 3> target = {roll.constrainDegrees(0),
-        pitch.constrainDegrees(90.0 - pitch_aim_deg), yaw.constrainDegrees(0)};
+        pitch.present ? boresightElevationDeg(joint) : 0.0, yaw.constrainDegrees(0)};
     for (double value : target)
         if (std::abs(value) > 327.67)
             throw std::invalid_argument("AIM joint angle exceeds the vendor angle command range");
@@ -145,20 +172,25 @@ std::array<double, 3> GimbalConfig::aimTargetDegrees() const
 
 double GimbalConfig::missionJointMinDeg() const
 {
-    return std::max(90.0 - static_cast<double>(pitch_mission_max_deg), static_cast<double>(pitch.min_deg));
+    // 窗口下界: 相机相对机身的 FLU 俯仰 -90 + pitch_mission_max (光轴高出机头
+    // 90 - max 度) 换算到关节域, 再与机械行程取交。
+    return std::max(pitchJointForRosPitch(-90.0 + static_cast<double>(pitch_mission_max_deg)),
+                    static_cast<double>(pitch.min_deg));
 }
 
 double GimbalConfig::missionJointMaxDeg() const
 {
-    return std::min(90.0 - static_cast<double>(pitch_mission_min_deg), static_cast<double>(pitch.max_deg));
+    return std::min(pitchJointForRosPitch(-90.0 + static_cast<double>(pitch_mission_min_deg)),
+                    static_cast<double>(pitch.max_deg));
 }
 
-tf2::Quaternion GimbalConfig::constrainMissionOrientation(const tf2::Quaternion &relative, bool mission_window) const
+tf2::Quaternion GimbalConfig::constrainMissionOrientation(const tf2::Quaternion &relative) const
 {
     // Physical joint order matches the vendor pose: yaw * roll * pitch.
     // Unlike ZYX, ZXY has no pitch singularity at the new body-Z AIM reference.
     // 安装旋转: 期望/输出均为机身系相机姿态; 分解前先除掉 mount, 重建时再
-    // 乘回 (恒等安装时与原实现逐位一致)。
+    // 乘回 (恒等安装时与原实现逐位一致)。只钳机械行程 (关节域); MISSION 窗口由
+    // 关节域速率门控执行 (真机 updateMissionControl / AirSim 同语义)。
     const auto desired = relative.normalized();
     const tf2::Matrix3x3 matrix((mount.inverse() * desired).normalized());
     const double r = std::asin(std::clamp(matrix[2][1], -1.0, 1.0));
@@ -167,14 +199,11 @@ tf2::Quaternion GimbalConfig::constrainMissionOrientation(const tf2::Quaternion 
     const double y = singular ? std::atan2(matrix[1][0], matrix[0][0]) :
         std::atan2(-matrix[0][1], matrix[1][1]);
     const auto wrap = [](double angle) { return std::atan2(std::sin(angle), std::cos(angle)); };
-    const auto limited = [this, mission_window](double roll_angle, double pitch_angle, double yaw_angle) {
+    const auto limited = [this](double roll_angle, double pitch_angle, double yaw_angle) {
         const double deg = 180.0 / M_PI;
-        // mission_window: 俯仰钳到 MISSION 窗口 (抬头正关节域, 已与机械行程取交);
-        // 否则仅机械行程 (HORIZON 回平不受 MISSION 窗口约束)。
-        const double pitch_lo = mission_window ? missionJointMinDeg() : pitch.min_deg;
-        const double pitch_hi = mission_window ? missionJointMaxDeg() : pitch.max_deg;
         const double pitch_joint = pitch.present ?
-            std::clamp(-pitch_angle * deg, pitch_lo, pitch_hi) : 0.0;
+            std::clamp(-pitch_angle * deg, static_cast<double>(pitch.min_deg),
+                       static_cast<double>(pitch.max_deg)) : 0.0;
         return apm_bridge::gimbalCameraToWorld(mount,
             {roll.constrainDegrees(roll_angle * deg) / deg, pitch_joint / deg,
              yaw.constrainDegrees(-yaw_angle * deg) / deg}, {roll.present, pitch.present, yaw.present});
@@ -197,8 +226,9 @@ GimbalConfig GimbalConfig::fromParameters(rclcpp::Node &node)
         node.declare_parameter<double>(name, static_cast<double>(def));
         return static_cast<float>(node.get_parameter(name).as_double());
     };
-    // 机械行程限位: 编码器(关节)域, FRD 抬头正, 按图纸实测配置。
-    // 与姿态角/pitch_hold/pitch_aim 无关, 仅作为编码器角度门控与 AIM 目标钳制。
+    // 机械行程限位: 编码器(关节)域, 抬头正, 按图纸实测配置。编码器角度门控与 AIM
+    // 目标钳制; MISSION 窗口与 HORIZON 的期望俯仰 (pitch_hold) 也与它取交/被它钳制
+    // (2026-12-14: HORIZON 只受机械行程限制)。
     cfg.roll.min_deg = param_f("gimbal.roll_travel_min", cfg.roll.min_deg);
     cfg.roll.max_deg = param_f("gimbal.roll_travel_max", cfg.roll.max_deg);
     cfg.pitch.min_deg = param_f("gimbal.pitch_travel_min", cfg.pitch.min_deg);
@@ -243,16 +273,11 @@ GimbalConfig GimbalConfig::fromParameters(rclcpp::Node &node)
     if (!std::isfinite(cfg.pitch_mission_min_deg) || !std::isfinite(cfg.pitch_mission_max_deg) ||
         cfg.pitch_mission_min_deg >= cfg.pitch_mission_max_deg)
         throw std::invalid_argument("Invalid gimbal MISSION pitch window (min < max required)");
-    // ROS 域窗口 [-90+min, -90+max] 取反到抬头正关节域后与机械行程取交,
-    // 不相交 (lo > hi) 时拒绝启动。
-    if (cfg.missionJointMinDeg() > cfg.missionJointMaxDeg())
-        throw std::invalid_argument("Gimbal MISSION pitch window does not intersect mechanical travel");
-    cfg.aimTargetDegrees();
 
     node.declare_parameter<bool>("gimbal.send_uav_data", cfg.send_uav_data);
     node.get_parameter("gimbal.send_uav_data", cfg.send_uav_data);
 
-    // ---- 基座安装旋转 (行主序 3x3, 默认单位阵) ----
+    // ---- 基座安装旋转 (行主序 3x3, 默认单位阵; 三列 = 关节零位时相机 X/Y/Z 在机体 FLU 的方向) ----
     node.declare_parameter<std::vector<double>>(
         "gimbal.mount_rotation", std::vector<double>{1, 0, 0, 0, 1, 0, 0, 0, 1});
     const auto mount_rows = node.get_parameter("gimbal.mount_rotation").as_double_array();
@@ -287,6 +312,34 @@ GimbalConfig GimbalConfig::fromParameters(rclcpp::Node &node)
         if (cfg.mount.w() < 0)
             cfg.mount = tf2::Quaternion(-cfg.mount.x(), -cfg.mount.y(), -cfg.mount.z(), -cfg.mount.w());
     }
+    // 俯仰关节轴 (mount 的第二列 = 相机图像左方向) 须沿机体 +Y (左): pitch_aim 与 MISSION
+    // 窗口约束的是 "相机相对机身的 FLU 俯仰", 关节角与它只差 mountBoresightElevationDeg()
+    // 这一个常数的前提是: 关节轴与机体 Y 轴平行 (斜交时光轴扫出的圆与机体 X-Z 平面
+    // 斜交), 且指向 +Y 而不是 -Y (相机绕自身光轴翻装 180° 时, 正的抬头关节角把光轴
+    // 转向机头而不是机尾, 线性关系的符号反转 —— 2026-12-14 评审发现)。
+    if (cfg.pitch.present)
+    {
+        const tf2::Matrix3x3 axes_matrix(cfg.mount);
+        if (std::hypot(axes_matrix[0][1], axes_matrix[2][1]) > MOUNT_PITCH_AXIS_TILT_SIN ||
+            axes_matrix[1][1] < MOUNT_PITCH_AXIS_COS)
+            throw std::invalid_argument(
+                "gimbal.mount_rotation: the pitch axis (the camera's image-left direction) must point along the "
+                "body +Y axis (within 10 degrees) for pitch_aim and the MISSION window to describe the camera's "
+                "pitch relative to the body");
+    }
+    // 以上两项都依赖安装: 窗口与 AIM 期望的关节域边界必须在 mount 读入之后再校验。
+    // ROS 域窗口 [-90+min, -90+max] (相机相对机身的 FLU 俯仰) 经安装换算到关节域后与
+    // 机械行程取交; 不相交时拒绝启动。设了窗口而交集为空集 (lo == hi) 同样拒绝 ——
+    // 否则门控条件 limit_lo < limit_hi 恒假, 窗口被静默关闭 (例如把立装矩阵按 FRD 写
+    // 反号时得到的正是 [110, 110])。未设窗口 (±1000) 时交集就是机械行程本身。
+    // 交集宽度按容差判空 (1e-6°): 换算里有 atan2×180/π, 交集恰好退化为一点时 lo 与 hi 会差
+    // 1e-14 量级, 精确相等判不出来 (2026-12-14 单测抓到)。
+    const bool window_set = cfg.pitch_mission_min_deg != -1000.0f || cfg.pitch_mission_max_deg != 1000.0f;
+    if (cfg.missionJointMinDeg() > cfg.missionJointMaxDeg() ||
+        (window_set && cfg.pitch.min_deg < cfg.pitch.max_deg &&
+         cfg.missionJointMaxDeg() - cfg.missionJointMinDeg() < 1e-6))
+        throw std::invalid_argument("Gimbal MISSION pitch window does not intersect mechanical travel");
+    cfg.aimTargetDegrees();
 
     return cfg;
 }
@@ -469,6 +522,39 @@ void GimbalControl::updateVehicleState(const sensor_msgs::msg::Imu &imu, double 
     setUavData(true, angle, acceleration);
 }
 
+double GimbalControl::refreshBodyElevation(std::chrono::steady_clock::time_point now)
+{
+    // 机首仰角 (抬头正) 直接由 X 轴世界方向提取: 与 ZYX pitch 同值 (|pitch| < 90° 逐位
+    // 一致), 但不计算也不依赖其 roll/yaw 分支 (那里 |pitch|→90° 时跳 180°)。近垂直
+    // (>= 85°, 机首水平投影退化/方位翻转) 冻结跟随项: 厂商 cam_angle 域连续过顶 (实测
+    // ±137°), 而仰角过顶后非单调回落 —— 不冻结会让目标语义反转、伺服朝错误方向追。
+    // FC 姿态过期时同样冻结在上一有效值。AIM 跟随项与 C-20S HORIZON 行程可达范围共用。
+    std::lock_guard<std::mutex> lock(mtx);
+    if (vehicle_stamp != std::chrono::steady_clock::time_point{} &&
+        now - vehicle_stamp <= std::chrono::milliseconds(UAV_DATA_TIMEOUT_MS))
+    {
+        const double elevation = apm_bridge::bodyBoresightElevationDeg(vehicle_orientation);
+        if (std::abs(elevation) < 85.0)
+            body_elevation_deg = elevation;
+    }
+    return body_elevation_deg;
+}
+
+double GimbalControl::turnToward(double error, double pitch_joint_deg) const
+{
+    if (cfg.pitch.min_deg >= cfg.pitch.max_deg || error == 0.0 || !std::isfinite(error))
+        return error;
+    const double other = error - std::copysign(360.0, error);
+    const auto inside = [&](double turn) {
+        const double end = pitch_joint_deg + turn;
+        return turn > 0 ? end <= cfg.pitch.max_deg : end >= cfg.pitch.min_deg;
+    };
+    const bool here = inside(error), there = inside(other);
+    if (here && (!there || std::abs(error) <= std::abs(other)))
+        return error;
+    return there ? other : error;
+}
+
 void GimbalControl::run()
 {
     if (running.load())
@@ -593,6 +679,7 @@ void GimbalControl::run()
             }
             else if (control_mode == apm_bridge::GimbalMode::AIM)
             {
+                const double body_elevation = refreshBodyElevation(now);
                 double body_rate_ff = 0;
                 bool feedback_fresh = false;
                 {
@@ -601,19 +688,7 @@ void GimbalControl::run()
                         now - feedback_stamp <= std::chrono::milliseconds(UAV_DATA_TIMEOUT_MS);
                     if (vehicle_stamp != std::chrono::steady_clock::time_point{} &&
                         now - vehicle_stamp <= std::chrono::milliseconds(UAV_DATA_TIMEOUT_MS))
-                    {
-                        // 机首仰角 (抬头正) 直接由 X 轴世界方向提取: 与 ZYX pitch 同值
-                        // (|pitch| < 90° 逐位一致), 但不计算也不依赖其 roll/yaw 分支
-                        // (那里 |pitch|→90° 时跳 180°)。近垂直 (>= 85°, 机首水平投影
-                        // 退化/方位翻转) 冻结跟随项: 厂商 cam_angle 域连续过顶 (实测
-                        // ±137°), 而仰角过顶后非单调回落 —— 不冻结会让目标语义反转、
-                        // 伺服朝错误方向追。
-                        const double elevation =
-                            apm_bridge::bodyBoresightElevationDeg(vehicle_orientation);
-                        if (std::abs(elevation) < 85.0)
-                            aim_body_pitch_deg = elevation;
                         body_rate_ff = vehicle_pitch_rate_up;
-                    }
                 }
                 for (int i = 0; i < 3; ++i)
                 {
@@ -624,11 +699,18 @@ void GimbalControl::run()
                 // 90-pitch_aim)。伺服比较域是 cam_angle (云台自身 IMU 的绝对俯仰,
                 // 安装无关的仰角域) —— 与安装旋转无关, 勿做 mount 关节换算 (2026-11-13
                 // 实测教训: 换算后目标 170°, 相机被推过顶到"水平朝后"顶住行程门)。
-                // mount 只进位姿融合 (gimbalCameraToWorld)。
-                const double target = aim_target_degrees[1] + aim_body_pitch_deg;
-                const double error = target - last_response.cam_angle[1] * 0.01; // 同抬头域
-                double speed = cfg.aim_follow_gain * error + body_rate_ff;
+                // mount 进位姿融合 (gimbalCameraToWorld) 和 AIM 期望的行程钳制
+                // (aimTargetDegrees, 2026-12-14), 不进这里的角度伺服比较。
+                const double target = aim_target_degrees[1] + body_elevation;
+                double error = target - last_response.cam_angle[1] * 0.01; // 同抬头域
                 const double joint = -last_response.mtr_angle[0] * 0.01; // 编码器低头正 → 抬头域
+                // cam_angle 在 ±180° 回绕: 相机过顶超过 90° 后读数变负 (2026-12-14 真机台架:
+                // 关节 +117.6° 时读 -147.6°, AIM 目标 80°)。按 cam 域原差算成 +228°, 指令
+                // "继续向上"被行程门置零, 相机停在过顶位置回不来 —— turnToward 在两个候选
+                // 方向里取既在行程内又短的 (评审补上的死角: 停在上行程门内侧、原差不足
+                // 半圈但穿出限位时, 同样要绕另一侧回来)。
+                error = turnToward(error, joint);
+                double speed = cfg.aim_follow_gain * error + body_rate_ff;
                 if (cfg.pitch.min_deg < cfg.pitch.max_deg &&
                     ((joint <= cfg.pitch.min_deg && speed < 0) || (joint >= cfg.pitch.max_deg && speed > 0)))
                     speed = 0; // 机械限位门: 只拦朝限位方向
@@ -711,8 +793,9 @@ void GimbalControl::run()
                 {
                     // C-20S 单轴逻辑: 俯仰轴由云台内置角度环闭环。
                     // 常态: 锁定+角度控制, 保持期望俯仰姿态角;
-                    // |IMU滚转角| > enter (载机大坡度/倒飞, 单轴无法维持水平且
-                    // 可能触发倾角保护): 切锁定+真实角速度 op=0 锁定当前俯仰角;
+                    // |IMU滚转角| > enter (俯仰轴相对水平面倾角过门限, 平飞时约坡度
+                    // enter..180-exit 度, 单轴无法维持水平且可能触发倾角保护):
+                    // 切锁定+真实角速度 op=0 锁定当前俯仰角;
                     // |滚转| < exit 后恢复角度控制 (exit 可设小于 enter 构成迟滞)
                     const float imu_roll_deg = last_response.cam_angle[0] * 0.01f;
                     if (!roll_hold_active && std::abs(imu_roll_deg) > cfg.roll_hold_enter_deg)
@@ -729,9 +812,37 @@ void GimbalControl::run()
                     if (!roll_hold_active)
                     {
                         // 锁定+角度控制: op_value 单位 0.01deg。LOCK+角度域为 cam
-                        // 姿态 (绝对俯仰, 安装无关), 不做 mount 换算。
-                        ctrl_op_type[1] = OP_TYPE_ANGLE;
-                        ctrl_op_value[1] = static_cast<int16_t>(cfg.pitch_hold_deg * 100.0f);
+                        // 姿态 (云台 IMU 的绝对俯仰), 不做 mount 换算。
+                        // HORIZON 只受机械行程限制 (2026-12-14; 此前没有任何行程处理,
+                        // 期望够不着时云台一直顶在行程门上): 光轴高出机头的仰角 = 关节角 +
+                        // mountBoresightElevationDeg, cam = 该仰角 + 机身仰角, 所以关节 =
+                        // cam − δ − 机身仰角; 期望俯仰钳进行程够得着的范围
+                        // [min + δ + 机身仰角, max + δ + 机身仰角]。
+                        const double mount_elevation = cfg.mountBoresightElevationDeg();
+                        const double body_elevation = refreshBodyElevation(now);
+                        const bool travel = cfg.pitch.min_deg < cfg.pitch.max_deg;
+                        const double hold = travel ?
+                            std::clamp(static_cast<double>(cfg.pitch_hold_deg),
+                                       static_cast<double>(cfg.pitch.min_deg) + mount_elevation + body_elevation,
+                                       static_cast<double>(cfg.pitch.max_deg) + mount_elevation + body_elevation) :
+                            static_cast<double>(cfg.pitch_hold_deg);
+                        // 行程门以编码器为准: 已在限位上而期望还在更外侧 (飞控姿态 + 安装
+                        // 与云台 IMU 两套基准在边界上可能差几度) 时保持当前姿态, 不顶行程。
+                        const double joint = -last_response.mtr_angle[0] * 0.01; // 编码器低头正 → 抬头正
+                        const double cam = last_response.cam_angle[1] * 0.01;
+                        const bool at_stop = travel &&
+                            ((joint <= cfg.pitch.min_deg && hold < cam) ||
+                             (joint >= cfg.pitch.max_deg && hold > cam));
+                        // cam_angle 回绕 (±180°): 相机停在过顶位置时读数为负, LOCK+角度伺服会
+                        // 从"近的一侧"转 —— 那一侧穿出上行程门, 之后被行程门永远保持。回程
+                        // 必须绕另一侧时改发速率指令 (与 AIM 同一个转向选择、同一个速率律)。
+                        const double turn = turnToward(hold - cam, joint);
+                        const bool around = turn != hold - cam;
+                        ctrl_op_type[1] = (at_stop || around) ? OP_TYPE_REAL_SPEED : OP_TYPE_ANGLE;
+                        ctrl_op_value[1] = around ?
+                            static_cast<int16_t>(std::round(std::clamp(cfg.aim_follow_gain * turn,
+                                -cfg.tracking.max_rate_dps, cfg.tracking.max_rate_dps) * 10.0)) :
+                            (at_stop ? 0 : static_cast<int16_t>(std::round(hold * 100.0)));
                     }
                     else
                     {
@@ -1031,8 +1142,9 @@ void GimbalControl::updateMissionControl(double dt)
     {
         double speed = rates[i] * signs[i] * 180.0 / M_PI;
         const double angle = encoder_signs[i] * last_response.mtr_angle[encoder[i]] * 0.01;
-        // 俯仰用 MISSION 相对机身窗口 (ROS FLU 域 [-90+min, -90+max], 向上 = -90°,
-        // 取反到抬头域 [90-max, 90-min] 并夹紧到机械行程); 滚转/偏航用机械行程。
+        // 俯仰用 MISSION 相对机身窗口 (相机相对机身的 FLU 俯仰 [-90+min, -90+max], 向上 =
+        // -90°; 经安装换算到抬头正关节域 [90-max-δ, 90-min-δ], δ = 关节零位光轴仰角, 并
+        // 夹紧到机械行程 —— 恒等安装 δ=0, 真机立装 δ=90°); 滚转/偏航用机械行程。
         // 门控只拦朝界外方向, 允许回界内。
         const double limit_lo = i == 1 ? cfg.missionJointMinDeg() : axes[i].min_deg;
         const double limit_hi = i == 1 ? cfg.missionJointMaxDeg() : axes[i].max_deg;

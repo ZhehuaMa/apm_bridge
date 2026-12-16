@@ -93,10 +93,13 @@ custom_link_bridge:
     # 解锁之后才启动时没有参考, 退回飞控零点 (原行为)。参考在每个未解锁帧重新取: “在地面”指“飞控上一次
     # 上锁时所在处”, 空中上锁再解锁后状态会停在 ON_GROUND。高度经 20 帧低通 (白噪声降到约四分之一,
     # 漂移和振动不滤), 垂直速度取 0.3 s 窗口差分。
+    # 2026-12-15: 门限 0.5 → 2.5 m。真机是手持发射器, 操作手解锁后还要把载具举到瞄准高度 (0.7-1.5 m)、
+    # 有时再抬高一点找目标, 0.5 m 会把这段准备动作判成 IN_AIR, 拦截节点于是不助推。解锁点到助推点的
+    # 真实上升量就是起飞本身 (助推从发射位置直接拉起到目标高度), 2.5 m 以下的高度变化一律视为准备动作。
     # 这三个新键只经过单元测试, 真机气压噪声没有量过: 首次外场使用前按 README “Landed state” 一节的
     # “Bench check” 在台架上过一遍 (载具放在比飞控气压零点高 1 m 以上的台子上, 桥先于解锁启动)。
     landed:
-      airborne_altitude: 0.5
+      airborne_altitude: 2.5 # m, 相对解锁前最后一帧的高度; 手持发射的准备动作低于它
       landing_altitude: 0.2
       takeoff_confirm_time: 0.5
       landing_confirm_time: 1.0
@@ -124,14 +127,16 @@ custom_link_bridge:
 
     gimbal:
       mission_on_ground: true # 在地面时是否允许执行任务
-      # ---- 基座安装旋转 (行主序 3x3, FRD 体坐标系; 默认单位阵 = 基座与机身对齐) ----
-      # 定义"编码器零位时云台基座相对机身"的固定安装角: camera_to_body =
-      # mount * (关节链)。只作用于位姿融合 (/fpv/gimbal, 编码器 -> 相机姿态) 与
-      # AirSim 运动学; AIM/HORIZON 伺服 (cam_angle 绝对俯仰域) 与行程门控 (编码器域)
-      # 均与安装无关, 不做换算。
-      # 当前真机立装定案 (2026-11-13 三轮台架验证): 编码器零位相机朝机身上方;
-      # 对准 ~80° 上仰目标时融合光轴 asin(2(x·z - w·y)) 读 +73° (残差 ~7° 为
-      # 编码器-IMU 域偏置, 需要时用 pitch_aim 吸收)。回中位相机朝上 = 快速自检锚点。
+      # ---- 基座安装旋转 (行主序 3x3, ROS FLU 机体 base_link; 默认单位阵 = 光轴朝机头) ----
+      # 三列依次是编码器零位时相机 X (光轴)、Y (图像左)、Z (图像上) 在机体里的方向:
+      # camera_to_body = mount * (关节链)。用于关节域量与相机姿态之间的换算: 位姿融合
+      # (/fpv/gimbal)、AirSim 运动学、pitch_aim 的机械行程钳制、MISSION 窗口的关节域
+      # 边界。pitch_aim 与 MISSION 窗口本身是"相机相对机身的俯仰", 不随安装改变含义;
+      # AIM/HORIZON 的伺服目标 (cam_angle 绝对俯仰域) 不做换算。
+      # 当前真机立装 (2026-11-13 三轮台架验证定案; 2026-12-14 桌面立装复测): 编码器零位
+      # 光轴沿机体 +Z 朝天; 抬头正的关节角朝天顶后方 (机尾) 增大, 朝机头一侧为负 ——
+      # 2026-12-14 实测 (云台 IMU 俯仰 ↔ 关节): 80° ↔ -10°, 水平 ↔ -95°, 过顶 110° ↔ +17°。
+      # 俯仰轴须与机体 Y 轴平行 (10° 内), 否则节点拒绝启动。
       # 注意: ①元素必须写浮点字面量 (整数会被 YAML 解析成 integer_array, 与
       # double 声明冲突, 启动即崩); ②校验正交 + det=+1, 否则节点拒绝启动。
       mount_rotation: [ 0.0, 0.0, -1.0,
@@ -146,6 +151,9 @@ custom_link_bridge:
       # home_tolerance_deg: 2.0  # 各轴编码器近零容差 (deg)
       # 共用俯仰角 (deg)：捷联仍为机身固定角 (FLU 正值低头)。
       # 真机/AirSim 增稳云台正值抬头，仅 HORIZON 使用；MISSION 以画面中心为目标。
+      # HORIZON 只受机械行程 pitch_travel_min/max 限制 (2026-12-14): 期望俯仰钳到
+      # 俯仰关节够得着的范围, 已在限位上而期望更靠外时保持当前姿态, 不顶行程;
+      # 不受 MISSION 窗口约束。
       pitch_hold: 0.0
       # AIM 相对机身俯仰期望为 -90 + pitch_aim (deg, ROS FLU 域: X 轴向 +Z 旋转
       # 为负, 向上 = -90°, 即对齐 ROS FLU +Z)。正值使瞄准线自 +Z 向鼻端回摆;
@@ -155,6 +163,7 @@ custom_link_bridge:
       tracking_max_rate: 600.0 # deg/s，每轴统一角速度上限。
       tracking_max_accel: 900.0 # deg/s^2.
       tracking_filter_tau: 0.12 # seconds.
+      tracking_rate_feedforward: 1.0 # 自稳补偿后的视线角速度前馈增益 (节点默认值, 此前未显式写出; 与 sitl_parameters.yaml 相同)。
       los_timeout: 0.5 # seconds.
       # MISSION 的目标视线由本节点从 /fpv/target_bbox 自己算 (不再订阅 /fpv/target_los):
       # 框用它的时间戳最近的 /fpv/gimbal 样本读取, 内参见顶层 `camera` 段。
@@ -162,7 +171,8 @@ custom_link_bridge:
       # 云台机型: C20S (单轴) / C40D (卧式两轴) / C200T (三轴)，决定参与控制的轴。
       model: "C20S"
       # ---- 机械行程限位 (编码器/关节域, 抬头正; 由图纸实测) ----
-      # 仅作编码器角度门控与 AIM 目标钳制, 与姿态角保持值无关。
+      # 编码器角度门控与 AIM 目标钳制; MISSION 窗口与 HORIZON 的期望俯仰 (pitch_hold)
+      # 也与它取交/被它钳制 —— HORIZON 只受这两个行程限制 (2026-12-14)。
       # roll_travel_min: -50.0    # deg
       # roll_travel_max: 50.0
       pitch_travel_min: -110.0
@@ -170,16 +180,19 @@ custom_link_bridge:
       # yaw_travel_min: 0.0
       # yaw_travel_max: 0.0
       # ---- MISSION 相对机身俯仰窗口 (deg, 基准同 pitch_aim: ROS FLU +Z 向上 = -90°) ----
-      # 跟踪中关节角限制在 [-90+pitch_mission_min, -90+pitch_mission_max] 内,
-      # 超界只拦朝外方向 (允许回界)。默认不设 = 机械行程全范围; 须与机械行程相交。
-      # 例: min=-20/max=70 => 关节角 ∈ [-110°, -20°] (上视为主, 略过顶)。
+      # 跟踪中, **相机相对机身的 FLU 俯仰** (绕机身 Y 轴, 过天顶连续) 限制在
+      # [-90+pitch_mission_min, -90+pitch_mission_max] 内, 超界只拦朝外方向 (允许回界;
+      # 是相机指向的约束, 不随安装方式改变含义)。桥把两条边界经 mount 换算到关节域后
+      # 门控: 立装下光轴高出机头的仰角 = 关节角 + 90°, 所以 min=-20/max=70 对应关节
+      # [-70°, 20°] (机头上方 20° 到过顶 20°)。默认不设 = 机械行程全范围; 须与机械行程相交。
       pitch_mission_min: -20.0
       pitch_mission_max: 70.0
       # pitch_roll_speed_scale: 12.0
       # yaw_speed_scale: 10.0
       # ---- C-20S HORIZON 单轴俯仰逻辑 ----
       # 锁定+角度控制保持期望俯仰角 (0=水平);
-      # |IMU滚转角| > roll_hold_enter (大坡度/倒飞): 锁定+零速保持当前俯仰角,
+      # |IMU滚转角| > roll_hold_enter (云台俯仰轴相对水平面的倾角过门限, 平飞时约坡度
+      # 75~105°): 锁定+零速保持当前俯仰角,
       # 回落到 roll_hold_exit 以下恢复角度控制 (exit 设小于 enter 可构成迟滞)。
       roll_hold_enter: 75.0
       roll_hold_exit: 70.0

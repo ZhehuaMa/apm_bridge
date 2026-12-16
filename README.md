@@ -108,10 +108,35 @@ positive vendor yaw is clockwise. Only the available axes differ:
 | C200T | present | present | present |
 
 Absent encoder slots are ignored, not interpreted as zero world rotation;
-those degrees of freedom remain coupled to the vehicle. All models assume
-aligned carrier/camera frames at encoder zero and no additional mounting
-rotation. No mounting flip is inferred from `inv_flag`; a different mounting
-requires an explicit calibrated extrinsic transform.
+those degrees of freedom remain coupled to the vehicle. The base installation
+is `gimbal.mount_rotation` (row-major 3x3, default identity; no mounting flip is
+inferred from `inv_flag`): the composition is
+`q_body * q_mount * q_z(-yaw) * q_x(roll) * q_y(-pitch)`, and the three columns
+of the matrix are the camera X (optical axis), Y (image left) and Z (image up)
+directions in the body ROS FLU frame (`base_link`) at encoder zero. Identity
+means the camera looks along the body nose with image up along body up. The
+vehicle's C20S is mounted upright - at encoder zero the camera looks along body
++Z, a nose-up-positive joint turns over the zenith toward the tail, the nose
+side is negative joint - which is `[0,0,-1; 0,1,0; 1,0,0]`. Write the elements as
+float literals (YAML integers become an `integer_array` and clash with the
+double declaration); the matrix must be orthonormal with det +1, and with a
+pitch axis its second column (the joint axis, the camera's image-left direction)
+must point along the body +Y axis within 10 degrees - a camera rolled 180 deg
+about its own optical axis is rejected, because a nose-up-positive joint would
+then turn the boresight toward the nose instead of the tail. A configured MISSION
+window whose joint-domain bounds do not overlap the mechanical travel is
+rejected as well.
+
+The mount converts between joint-domain quantities and the camera attitude: the
+pose above, the AirSim backend's virtual encoders and joint targets, the
+mechanical-travel clamp of the AIM setpoint and the joint-domain bounds of the
+MISSION window. It does not change what `pitch_aim` and the MISSION window mean
+(the camera's pitch relative to the body) nor the vendor servo domains: with the
+pitch axis along body Y, the boresight's elevation above the nose is
+`pitch joint + mountBoresightElevationDeg()` - 0 deg for identity, +90 deg for
+the upright mount - so the same window numbers select a joint range shifted by
+-90 deg on the vehicle (2026-12-14 bench: with the bounds left unshifted, every
+correction toward the image bottom was zeroed in MISSION on the real gimbal).
 
 The serial backend reorders `mtr_angle` from **pitch/roll/yaw** into the joint
 chain; it never mixes absolute `cam_angle` roll/pitch with vehicle heading.
@@ -162,7 +187,7 @@ mode is published on `/fpv/gimbal_mode` (`std_msgs/msg/String`, transient-local)
 | Mode | Selection | Actuated camera behavior |
 | --- | --- | --- |
 | HOMING | First connection of the serial gimbal when `gimbal.home_on_connect` is true (default) | FPV + angle 0 (encoder zero = mechanical zero, bench-verified `mtr = -op`) with `fl_sens=15`; all axes are driven to encoder zero before any mode control runs. Ends when every present axis is within `gimbal.home_tolerance_deg` of zero or after `gimbal.home_timeout_s` (warning, mode control resumes). Once per node lifetime. |
-| AIM | Disarmed/startup, manual aiming before a mission, or a new tracker `ON` | Vendor command 4, FPV angle control; camera +X aims toward body ROS FLU +Z (up), offset by `pitch_aim` (body-relative pitch `-90 + pitch_aim`, up = -90 deg), within joint limits. |
+| AIM | Disarmed/startup, manual aiming before a mission, or a new tracker `ON` | Serial C20S: vendor command 4, LOCK + real rate (position P plus body-pitch-rate feed-forward, gimbal-IMU pitch domain; FPV mode is no longer used); AirSim: explicit joint angles. Camera +X aims toward body ROS FLU +Z (up), offset by `pitch_aim` (body-relative pitch `-90 + pitch_aim`, up = -90 deg), within joint limits. |
 | MISSION | `/fpv/mission_state=true` and FC OFFBOARD authorized | Center LOS pitch/yaw at zero using external feedback + compensated rate feedforward; command 4, LOCK + REAL_SPEED, with mechanical limits. |
 | HORIZON | Mission exit, tracker `OFF`, API manual request, or pilot takeover while airborne | Keep heading aligned with the body and pitch at `pitch_hold` above horizontal. Stabilize roll on models that have a roll motor. |
 
@@ -193,14 +218,39 @@ window below) uses the **ROS FLU relative-pitch convention**: rotating the body
 - AIM requests body-relative pitch **`-90 + pitch_aim`**. At offset zero, camera
   +X is parallel to body FLU +Z (up); a positive offset tips the boresight back
   from +Z toward the body nose (e.g. `pitch_aim=10` -> -80 deg = 80 deg up). It
-  follows body motion and does not use `pitch_hold`.
+  follows body motion and does not use `pitch_hold`. The setpoint is the
+  camera's pitch relative to the body whatever the mount; only its mechanical
+  travel clamp is converted into the joint domain through `gimbal.mount_rotation`.
 - MISSION always requests **zero pitch/yaw LOS error**, independent of both
-  offsets. During tracking the pitch joint is additionally bounded by the
-  body-relative window **`[-90+pitch_mission_min, -90+pitch_mission_max]`**
-  (same ROS FLU reference), intersected with mechanical travel. Travel limits
-  can prevent full centering; unavailable axes are not commanded, and hardware
-  rates cannot push farther outward at a bound.
-- HORIZON alone uses `pitch_hold`, relative to horizontal, exactly as before.
+  offsets. During tracking the camera's pitch relative to the body is
+  additionally bounded by the window
+  **`[-90+pitch_mission_min, -90+pitch_mission_max]`** (same ROS FLU reference,
+  continuous through the zenith). The bridge converts the two bounds into pitch
+  joint angles through `gimbal.mount_rotation` and intersects them with
+  mechanical travel: identity gives `[90-max, 90-min]`, the upright mount gives
+  the same range shifted by -90 deg (`-20/70` -> joint `[-70, 20]`). The bound
+  is a one-sided rate gate on a world-holding gimbal in both backends: it only
+  zeroes commands that would leave the window, so the camera holds its line of
+  sight and still follows a target that moves toward the inside, but it cannot
+  correct back toward the outside until the joint is inside again. Travel
+  limits can prevent full centering; unavailable axes are not commanded, and
+  hardware rates cannot push farther outward at a bound.
+- HORIZON alone uses `pitch_hold`, relative to horizontal, and is limited by the
+  **mechanical travel only** (`pitch_travel_min/max`, joint domain; 2026-12-14). On
+  the C20S the setpoint is clamped to the pitch the joint can reach for the current
+  nose elevation and mount - joint = gimbal-IMU pitch − `mountBoresightElevationDeg`
+  − nose elevation, so the reachable gimbal-IMU pitches are
+  `[pitch_travel_min + mount + nose, pitch_travel_max + mount + nose]` - and when
+  the encoder is at a stop with the setpoint still beyond it, the camera holds where
+  it is instead of pushing (until that day the serial C20S HORIZON branch had no
+  travel handling). The AirSim backend clamps the HORIZON pose to the joint travel
+  the same way. The MISSION window does not apply in HORIZON.
+  The vendor gimbal reports its pitch wrapped at ±180 deg, so a camera parked more
+  than 90 deg past the zenith (joint beyond +90 deg on the upright mount) reads negative. AIM and HORIZON pick the turn toward the setpoint that
+  stays inside the travel (`GimbalControl::turnToward`): when the short way in
+  that reading would leave the travel, they take the other way round - AIM as
+  before, HORIZON through a rate command instead of the angle servo, which would
+  drive into the upper stop and be held there.
 
 **The existing default pitch travel is [-135,+40] degrees** (nose-up-positive
 joint domain, opposite sign to the ROS pitch above). Consequently the default
@@ -208,13 +258,24 @@ joint domain, opposite sign to the ROS pitch above). Consequently the default
 setpoint and logs a warning. Do not enlarge real mechanical limits without
 checking the device/drawing. `pitch_aim=50` requests +40; `pitch_aim=90`
 recovers the former body-forward AIM direction. To test exact +Z alignment in
-AirSim, use a simulation-only config with `pitch_max>=90` (and enough margin for
-the requested offset). Equal min/max retains the existing disabled-limit convention.
+AirSim, the pitch joint must be able to reach it: `gimbal.pitch_travel_max>=90`
+on the identity mount (and enough margin for the requested offset); the shipped
+`sitl_parameters.yaml` is upright-mounted and has +Z at joint 0. Equal min/max retains the existing disabled-limit convention.
 
 AirSim AIM uses the explicit joint angles without folding pitch into ZYX's
 [-90,+90] branch. MISSION constraints use the vendor's yaw-roll-pitch joint order
 and choose the nearest feasible orientation; looking along body +Z no longer
 causes an Euler-angle flip or false single-axis roll-protection trigger.
+
+Since 2026-12-14 the simulator's single-axis roll protection keys, in every
+mode, on the same quantity as the vehicle (`cam_angle[0]`: the tilt of the
+pitch axis, i.e. the camera's image-left axis, from horizontal — the body's
+Y axis for the C20S, whatever the joint angle; the real gimbal reports the
+base's -4 deg of roll at 95 and 110 deg of pitch). Before, HORIZON and AIM
+took the ZYX Euler roll of the camera attitude, which is amplified within
+about 10 deg of the world zenith and folds to 180 deg past it: a camera parked
+overhead at a mission's end put HORIZON into the protection hold instead of
+levelling it.
 
 The fixed-mount strapdown convention below is unchanged; a physical fixed camera
 cannot implement these actuated modes.
@@ -223,8 +284,9 @@ cannot implement these actuated modes.
 in hardware **and AirSim**. Absent axes remain body-coupled; a pitch-only gimbal
 cannot correct a target's horizontal error. Both backends apply mechanical
 limits and C20S roll-protection hysteresis. Exact horizon hold can be unreachable
-at extreme body attitudes or mechanical limits. Mechanical/protection stops
-take priority over smoothing.
+at extreme body attitudes (the C20S then holds, under the roll protection) or
+beyond the pitch travel (HORIZON then stops at the travel limit instead of
+pushing against it). Mechanical/protection stops take priority over smoothing.
 
 MISSION parameters (same YAML keys on both backends):
 
@@ -234,7 +296,7 @@ MISSION parameters (same YAML keys on both backends):
 | `gimbal.tracking_max_rate` | 30.0 | Per-axis limit, deg/s; MISSION tracking, HORIZON leveling and AIM/HORIZON angle trajectories (absorbs the former `max_angle_speed`) |
 | `gimbal.tracking_max_accel` | 90.0 | Per-axis command slew limit, deg/s² |
 | `gimbal.tracking_filter_tau` | 0.15 | First-order commanded-rate filter, seconds |
-| `gimbal.tracking_rate_feedforward` | 1.0 | Gain on ego-compensated LOS angular-rate feedforward; 0 retains angle feedback only for noisy rendered-camera tracking |
+| `gimbal.tracking_rate_feedforward` | 1.0 | Gain on ego-compensated LOS angular-rate feedforward (the value the vehicle and, since 2026-12-14, the simulator fly); 0 = angle feedback only |
 | `gimbal.los_timeout` | 0.3 | Maximum LOS sample age, including transport delay, seconds |
 | `gimbal.los_rate_tau` | 0.12 | Low-pass on the LOS rates, seconds (the trackers' `los.rate_filter_tau`) |
 | `camera.width_px`, `camera.height_px` | 640, 480 | Size in px of the images the tracker measures its boxes in. drone_interceptor's parameters, see "Camera intrinsics" |
@@ -245,7 +307,12 @@ together. Saturation scales the actuated rate vector uniformly to preserve its
 correction direction; absent axes cannot consume the rate budget. Spherical LOS
 derivatives are not directly assigned to gyro axes.
 Mode transitions reset the LOS controller's rate history. Rate/acceleration/filter
-parameters must be finite and positive; the tracking rate must not exceed 150 deg/s.
+parameters must be finite and positive; the tracking rate must not exceed 1500 deg/s.
+Both parameter files carry the same tracking loop since 2026-12-14 (gain 2, 600 deg/s,
+900 deg/s², filter 0.12 s, feedforward 1.0); the simulator yaml used to fly 150 deg/s and 600 deg/s² (rate
+feed-forward 1.0, the node default), and the mission script's launcher overlay
+140 deg/s with feed-forward 0.
+`test/gimbal_mount_window_test.py` pins the two files to each other.
 
 ### Mode-transition motion limits
 
@@ -379,9 +446,10 @@ motion, so the rate filter starts over for that box, which the trackers also do
 for their own `/fpv/target_los`.
 
 Since 2026-11-30 the node derives the line of sight from the box itself and no
-longer subscribes to `/fpv/target_los`. It does what the vehicle tracker does
-(`drone_tracker`: `target_los.h`, `rotation_history.h`; the port is
-`include/target_los.h`, golden-tested against the same values):
+longer subscribes to `/fpv/target_los`. The derivation is a port of the tracker-side
+estimator of the `drone_tracker` package (`target_los.h`, `rotation_history.h`; the port is
+`include/target_los.h`, golden-tested against the same values) and holds for any tracker
+that measures boxes in this camera:
 
 | Quantity | Meaning |
 | --- | --- |
@@ -390,10 +458,10 @@ longer subscribes to `/fpv/target_los`. It does what the vehicle tracker does
 | pitch / yaw rate | Angle derivatives of the ray carried from the previous box into the current camera frame, low-passed with `gimbal.los_rate_tau`, rad/s |
 
 The camera attitude of a box is the `/fpv/gimbal` sample **nearest to the box's
-stamp**, taken from what this node itself publishes. That is the vehicle
-tracker's derivation, where no capture-time pose exists either; the simulator
+stamp**, taken from what this node itself publishes. That is the only derivation
+a tracker without a capture-time pose has (a real camera has none); the simulator
 tracker used to publish a LOS computed from the image's true capture pose, a
-path the vehicle never takes. The rates are spherical **LOS angle derivatives**,
+path a real camera never offers. The rates are spherical **LOS angle derivatives**,
 not an IMU angular-velocity vector or a translational velocity: camera and
 airframe **rotational** ego-motion is removed by rotating the previous ray into
 the current camera frame before differentiating; vehicle translation remains
@@ -447,11 +515,12 @@ not required.
 
 `parameters/sitl_parameters.yaml` carries the AirSim camera "0" (1536x960 at 72 deg,
 as `airsim_tracker`'s `camera.fov_deg` / `camera.width_px` / `camera.height_px`);
-`parameters/custom_link_parameters.yaml` the vehicle camera's matrix from
-`balloon_tracker_params.yaml` (MV-IMX265M, 6.0 mm, 3.45 um, 1520 -> 960 px:
-`fx = fy = 6.0 * 1000 / 3.45 * 960 / 1520`), which must equal the tracker's start-up
-line `Camera Intrinsics: fx= fy= px= py=`. Keep each block identical to the
-`camera:` block of the interceptor's parameter file for the same vehicle.
+`parameters/custom_link_parameters.yaml` the vehicle camera as width/height/fov
+(1920x1200 at 71.51 deg, SC233HGS with a 4 mm lens: `fx = fy = 960 / tan(35.755 deg)`
+= 1333.3; the former MV-IMX265M 960x960 matrix is kept as a commented line). It
+must match the image the tracker measures its boxes in and the `camera:` block of
+the interceptor's parameter file for the same vehicle (the node logs what it
+resolved: `Camera intrinsics (fov_deg | intrinsics matrix): fx= fy= cx= cy=`).
 
 ### Fixed-pitch strapdown camera
 
@@ -1134,6 +1203,11 @@ control, synthetic FDM/IMU data, or vehicle pose teleportation is used.
 Prerequisites: an idle running BetaFlight Play session, camera 0 at 1536x960 /
 72-degree scene FOV with built-in stabilization disabled, a sourced ROS
 workspace, the Cosys-AirSim Python SDK, and free TCP ports 5761/5763/5764.
+The Copter must be resting on the ground and the TargetDrone actor (the geometric
+target of the MISSION stage) parked inside the MISSION window as seen from it,
+20 to 110 deg above the nose (2026-12-14: 60 m ahead and 47 m up, 38 deg); a
+fresh Play session has neither, both aircraft fall through the world until they
+are placed (the mission script does that itself).
 The script uses isolated ROS domain **173** by default, waits for real 1-g
 sensor data before initializing its flight estimator, then lands and confirms
 disarming and restoration of its configured ground AIM reference before stopping
@@ -1146,7 +1220,7 @@ source ../../install/setup.bash
 python3 test/airsim_gimbal_flight.py \
   --binary /path/to/betaflight/obj/main/betaflight_SITL.elf \
   --eeprom /path/to/betaflight/eeprom.bin \
-  --model C20S --pitch-aim -90.0 --pitch-hold 10.0 --output /tmp/gimbal-c20s-run
+  --model C20S --pitch-aim 90.0 --pitch-hold 10.0 --output /tmp/gimbal-c20s-run
 # Repeat with --model C200T and a DIFFERENT output directory.
 ```
 
