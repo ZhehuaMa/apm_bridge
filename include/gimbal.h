@@ -166,30 +166,47 @@ struct GimbalConfig
 
     // AIM: camera +X aims toward body FLU +Z. 相对机身俯仰期望为
     // -90 + pitch_aim (deg, ROS FLU 域: X 轴向 +Z 旋转为负, 向上 = -90°;
-    // 正值 pitch_aim 使瞄准线自 +Z 向机身鼻端回摆)。
+    // 正值 pitch_aim 使瞄准线自 +Z 向机身鼻端回摆)。这是**相机相对机身的俯仰**, 与
+    // 安装方式无关; 机械行程在关节域, 经 mount 换算后钳制 (aimTargetDegrees)。
     float pitch_aim_deg = 0.0f;
     // MISSION 相对机身俯仰窗口 (deg, 基准同 pitch_aim: ROS FLU +Z(向上) = -90°):
-    // 跟踪时关节角 (ROS 域) 限制在 [-90+pitch_mission_min, -90+pitch_mission_max]。
+    // 跟踪时**相机相对机身的 FLU 俯仰** (绕机身 Y 轴, 过天顶连续) 限制在
+    // [-90+pitch_mission_min, -90+pitch_mission_max]。它是相机指向的约束, 不随安装方式
+    // 改变含义; 换算到关节域见 missionJointMin/MaxDeg。
     // 默认 ±1000 = 不额外限制 (退化为机械行程); 窗口须与机械行程相交。
     float pitch_mission_min_deg = -1000.0f;
     float pitch_mission_max_deg = 1000.0f;
-    // MISSION 俯仰窗口换算到抬头正关节域 (ROS 域取反) 并与机械行程取交:
-    // [90-pitch_mission_max, 90-pitch_mission_min] ∩ [pitch.min_deg, pitch.max_deg]。
-    // 默认 ±1000 (不设窗口) 时退化为机械行程本身。真机 updateMissionControl 的
-    // 限位门与 AirSim constrainMissionOrientation(mission_window=true) 共用。
+    // MISSION 窗口换算到俯仰关节域 (抬头正, 编码器域) 并与机械行程取交:
+    // [pitchJointForRosPitch(-90+max), pitchJointForRosPitch(-90+min)] ∩
+    // [pitch.min_deg, pitch.max_deg]。恒等安装即 [90-max, 90-min]; 立装 (关节零位
+    // 光轴朝天) 整体平移 -90°。真机 updateMissionControl 的限位门与 AirSim 的关节域
+    // 门控共用。默认 ±1000 (不设窗口) 时退化为机械行程本身。
     double missionJointMinDeg() const;
     double missionJointMaxDeg() const;
+    // 安装换算 (单俯仰轴): mountBoresightElevationDeg() = 关节零位时光轴在机体 X-Z
+    // 平面内高出机头的仰角 (恒等安装 0°, 真机立装 +90°)。俯仰轴沿机体 Y 时, 光轴高出
+    // 机头的仰角 = 俯仰关节角 + 该值, 所以 "相机相对机身的 FLU 俯仰" 与关节角只差一个
+    // 由安装决定的常数 (2026-12-14 真机台架: 立装下窗口未平移, 目标在画面下方的修正
+    // 全被门控置零)。
+    double mountBoresightElevationDeg() const;
+    double boresightElevationDeg(double pitch_joint_deg) const;  // 关节角 -> 光轴高出机头的仰角
+    double pitchJointForRosPitch(double ros_pitch_deg) const;     // ROS FLU 相对俯仰 -> 关节角
     // AIM 速率跟随环: 位置增益 (1/s), 与机身俯仰速率前馈 (增益 1) 配合,
     // 目标角误差 → LOCK+真实角速度指令。台架实测滞后 ~0.05s (角度环方案 ~0.15s)。
     float aim_follow_gain = 8.0f;
 
     // HORIZON alone holds this angle above horizontal; MISSION centers LOS at zero.
     // Positive values retain the vendor nose-up convention.
+    // HORIZON is limited by the MECHANICAL TRAVEL only (pitch_travel_min/max, joint domain;
+    // 2026-12-14): on the C20S the setpoint is clamped to the pitch the joint can reach for the
+    // current nose elevation and mount, and at a stop the camera holds instead of pushing.
     // C-20S HORIZON uses the built-in angle loop:
-    // 云台 IMU 滚转角 |cam_angle[0]| > roll_hold_enter 时 (载机大坡度/倒飞,
-    // 单轴无法维持水平且可能触发倾角保护): 切换锁定+真实角速度控制,
-    // op_value=0 锁定当前俯仰角;
-    // |滚转| < roll_hold_exit 后恢复角度控制 (可将 exit 设小于 enter 构成迟滞)
+    // 云台 IMU 滚转角 |cam_angle[0]| > roll_hold_enter 时 (俯仰轴相对水平面的倾角过
+    // 门限: 平飞时相当于载机坡度约 enter..180-exit 度, 单轴无法维持水平且可能触发
+    // 倾角保护): 切换锁定+真实角速度控制, op_value=0 锁定当前俯仰角;
+    // |滚转| < roll_hold_exit 后恢复角度控制 (可将 exit 设小于 enter 构成迟滞)。
+    // cam_angle[0] 是俯仰轴 (相机 X) 的倾角, 接近倒飞时回落 —— 台架只实测到 ±31° 和
+    // 底座水平的过顶读数, 倒飞附近未实测 (2026-12-14); 仿真后端按同一量实现。
     float pitch_hold_deg = 0.0f;
     float roll_hold_enter_deg = 75.0f;
     float roll_hold_exit_deg = 75.0f;
@@ -198,12 +215,14 @@ struct GimbalConfig
     // 因此默认关闭，实机验证符号约定后再开启。
     bool send_uav_data = false;
 
-    // 云台基座安装旋转 (FRD 体坐标系, 参数 gimbal.mount_rotation 行主序 3x3,
-    // 默认单位阵): camera_to_body = mount * (关节链)。
-    // 只作用于位姿融合与 AirSim 运动学 (编码器 -> 相机姿态); AIM/HORIZON 伺服
-    // (cam_angle 绝对俯仰域) 与行程门控 (编码器域) 均与安装无关, 勿做换算
-    // (2026-11-13 实测教训: 对伺服目标做 mount 换算会把相机推过顶顶住行程门)。
-    // 当前真机立装值见 YAML (编码器零位相机朝机身上方, 三轮台架定案)。
+    // 云台基座安装旋转 (参数 gimbal.mount_rotation 行主序 3x3, 默认单位阵):
+    // camera_to_body = mount * (关节链)。矩阵作用在 ROS FLU 机体 (base_link) 上: 三列依次
+    // 是关节零位时相机 X (光轴)、Y (图像左)、Z (图像上) 在机体里的方向 (恒等安装:
+    // 光轴朝机头、图像上朝机身上方)。只用于关节域量与相机姿态之间的换算: 位姿融合、
+    // AirSim 运动学、pitch_aim 与 MISSION 窗口的关节域边界。AIM/HORIZON 的伺服目标本身
+    // (cam_angle 绝对俯仰域) 与机械行程门控 (编码器域) 不做换算 (2026-11-13 实测教训:
+    // 对伺服目标硬乘 mount 会把相机推过顶顶住行程门)。
+    // 当前真机立装值见 YAML (关节零位光轴沿机体 +Z 朝天, 三轮台架定案)。
     tf2::Quaternion mount{0.0, 0.0, 0.0, 1.0};
 
     // 启动回中 (机械零点): 首次连接成功后以 FPV+角度 op=0 (编码器零点, 台架实测
@@ -239,9 +258,9 @@ struct GimbalConfig
      */
     static GimbalConfig fromParameters(rclcpp::Node &node);
     std::array<double, 3> aimTargetDegrees() const;
-    // relative: 机身系下的期望相机姿态。mission_window=true 时俯仰额外钳制到
-    // MISSION 窗口 (HORIZON 复位回平/极性分支判定不受窗口约束, 保持 false)。
-    tf2::Quaternion constrainMissionOrientation(const tf2::Quaternion &relative, bool mission_window = false) const;
+    // relative: 机身系下的期望相机姿态。各轴钳制到机械行程 (关节域, 经 mount 换算);
+    // MISSION 窗口不在这里钳制 (AirSim 后端用关节域速率门控, 与真机同语义)。
+    tf2::Quaternion constrainMissionOrientation(const tf2::Quaternion &relative) const;
 };
 
 /**
@@ -368,8 +387,16 @@ private:
     std::array<bool, 3> angle_axes{};
     std::atomic<apm_bridge::GimbalMode> mode{apm_bridge::GimbalMode::HORIZON};
     apm_bridge::GimbalMode control_mode = apm_bridge::GimbalMode::HORIZON;
-    double aim_body_pitch_deg = 0;   // AIM LOCK 同步: 载机抬头角缓存 (数据过期时冻结)
+    double body_elevation_deg = 0;    // 载机抬头角缓存 (deg, 抬头正; FC 姿态过期时冻结): AIM 跟随项
+                                      // 与 C-20S HORIZON 的行程可达范围共用
     double vehicle_pitch_rate_up = 0; // 载机抬头角速率 (deg/s, AIM 前馈)
+    // 刷新载机抬头角缓存并返回它: FC 姿态新鲜时更新, 近垂直 (>= 85°) 与数据过期时冻结。
+    double refreshBodyElevation(std::chrono::steady_clock::time_point now);
+    // AIM / HORIZON 的转向选择: cam_angle 在 ±180° 回绕, 而伺服比较的是它。cam 与俯仰
+    // 关节只差一个常数 (mountBoresightElevationDeg + 机身仰角), 所以 cam 域的差就是关节
+    // 域的差: 两个候选 (差本身, 以及绕另一侧的那个) 里取既落在机械行程内、转向又短的
+    // 那个; 都不在行程内时保留原差 (行程门照常处理)。
+    double turnToward(double error, double pitch_joint_deg) const;
     std::chrono::steady_clock::time_point control_stamp{};
     std::chrono::steady_clock::time_point feedback_stamp{};
     rclcpp::Time orientation_stamp{0, 0, RCL_ROS_TIME};

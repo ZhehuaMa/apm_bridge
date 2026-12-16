@@ -19,8 +19,9 @@ namespace apm_bridge
     // (theta -> +roll, -phi -> pitch-up, psi -> yaw). See
     // doc/gimbal_protocol_verified.md section 3.1 (2026-11-08 revision).
     //
-    // mount: 云台基座在载机 FRD 下的固定安装旋转 (参数 gimbal.mount_rotation,
-    // 行主序 3x3, 默认单位阵): camera_to_body = mount * (关节链)。
+    // mount: 云台基座在载机 ROS FLU 机体 (base_link) 下的固定安装旋转 (参数
+    // gimbal.mount_rotation, 行主序 3x3, 默认单位阵; 三列 = 关节零位时相机 X (光轴)/
+    // Y (图像左)/Z (图像上) 在机体的方向): camera_to_body = mount * (关节链)。
     inline tf2::Quaternion gimbalCameraToWorld(const tf2::Quaternion &body_to_world,
                                               const GimbalJointAngles &joints, const GimbalAxes &axes,
                                               const tf2::Quaternion &mount = tf2::Quaternion(0, 0, 0, 1))

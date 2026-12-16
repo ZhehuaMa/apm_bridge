@@ -27,16 +27,40 @@ custom_link_bridge:
     gimbal:
       mission_on_ground: true
       model: "C20S"
+      # ---- Installation and mechanical travel: the VEHICLE's (2026-12-14) ----
+      # The C20S is mounted upright on the vehicle: at encoder zero the camera looks along the
+      # body's +Z (up), a nose-up-positive joint turns over the zenith toward the tail, and the
+      # nose side is negative joint. mount_rotation is row-major 3x3 with float literals (integers
+      # are parsed as integer_array and clash with the double declaration). It only relabels the
+      # joint-domain quantities of the simulator backend (measured-pose projection, target joints,
+      # travel and MISSION window gates); AIM and HORIZON stay body-relative.
+      # pitch_travel_* is the encoder (joint) travel: the same numbers as the vehicle's, because
+      # rotating the base does not change the gimbal's own travel (confirmed by the user).
+      mount_rotation: [ 0.0, 0.0, -1.0,
+                        0.0, 1.0, 0.0,
+                        1.0, 0.0, 0.0 ]
+      pitch_travel_min: -110.0
+      pitch_travel_max: 110.0
       pitch_aim: 10.0 # AIM is -80 deg body-relative pitch (= -90 + pitch_aim, ROS FLU: up = -90 deg).
-      pitch_mission_min: -20.0 # MISSION joint window [-90+min, -90+max] = [-110, -20] deg.
+      # MISSION window: the camera's pitch relative to the body in FLU (continuous through the
+      # zenith) stays within [-90+min, -90+max] = [-110, -20] deg - the vehicle's numbers.
+      pitch_mission_min: -20.0
       pitch_mission_max: 70.0
-      pitch_travel_min: -120.0
-      pitch_travel_max: 120.0
       pitch_hold: 0.0 # HORIZON alone: positive nose-up, degrees. MISSION centers LOS at zero.
+      # HORIZON is limited by the mechanical travel only (pitch_travel_min/max, joint domain):
+      # the setpoint is clamped to what the pitch joint can reach for the current nose elevation
+      # and mount; at a stop the camera holds instead of pushing. No MISSION window in HORIZON.
+      # ---- Tracking loop: the VEHICLE's values (2026-12-14) ----
+      # Before that this file flew 150 deg/s and 600 deg/s^2 (rate feed-forward 1.0, the node
+      # default) against the vehicle's 600 deg/s, 900 deg/s^2 and 1.0, and the mission script's
+      # launcher overlay wrote 140 deg/s, 600 deg/s^2 and feed-forward 0 on top of it. Same
+      # numbers on both sides now; gimbal_mount_window_test.py pins them to
+      # custom_link_parameters.yaml.
       tracking_gain: 2.0
-      tracking_max_rate: 150.0 # deg/s, per actuated axis; the single per-axis speed cap for MISSION tracking and HORIZON leveling (absorbs the former max_angle_speed).
-      tracking_max_accel: 600.0 # deg/s^2.
+      tracking_max_rate: 600.0 # deg/s, per actuated axis; the single per-axis speed cap for MISSION tracking and HORIZON leveling (absorbs the former max_angle_speed).
+      tracking_max_accel: 900.0 # deg/s^2.
       tracking_filter_tau: 0.12 # seconds.
+      tracking_rate_feedforward: 1.0 # gain on the ego-compensated LOS-rate feedforward (the vehicle's value).
       los_timeout: 0.5 # seconds; tracker LOS stamps lag up to ~0.35 s under load — at 0.3 the MISSION gimbal intermittently drops to locked-hold and a fast target spirals it out of frame
       # The MISSION loop's target LOS is derived in this node from /fpv/target_bbox (it no longer
       # subscribes to /fpv/target_los): the box is read with the /fpv/gimbal sample nearest to its
@@ -96,8 +120,9 @@ custom_link_bridge:
     # also raised the vehicle by 2-6 cm after arming. Until 2026-12-07 the thresholds were 0.1 m and
     # 0.05 m with a 20-frame EMA and frame-to-frame vertical speed. Roughly 6% of runs reported
     # IN_AIR while the armed vehicle was still on the tray.
-    # 0.5 m is the real vehicle's value. The landing threshold is 0.3 m because a return-to-home landing
-    # rests 0.19 m above the tray (ON_GROUND returns 2-3 s after touchdown).
+    # The fixed simulator launcher uses a 0.5 m threshold. The hardware uses 2.5 m to account for
+    # height changes before takeoff. The 0.3 m landing threshold allows for the vehicle resting
+    # 0.19 m above the tray after a return-to-home landing (ON_GROUND returns 2-3 s after touchdown).
     landed:
       airborne_altitude: 0.5
       landing_altitude: 0.3

@@ -16,12 +16,14 @@
 namespace apm_bridge
 {
     // Target line of sight derived in this node from the tracker's box (/fpv/target_bbox) and the
-    // camera attitude this node itself publishes on /fpv/gimbal. It is the vehicle tracker's
-    // derivation (drone_tracker: src/hybrid_tracker/target_los.h, rotation_history.h, and the
-    // frame context in drone_tracker_node.cpp), brought over unchanged so that the gimbal loop
-    // sees the same thing in simulation and on the vehicle:
-    //   - the rotation is the /fpv/gimbal sample NEAREST to the box's stamp (the real tracker has
-    //     no capture-time pose either; until 2026-11-30 the simulator tracker published a
+    // camera attitude this node itself publishes on /fpv/gimbal. The derivation is brought over
+    // unchanged from the tracker-side estimator of the drone_tracker package (src/hybrid_tracker/
+    // target_los.h, rotation_history.h, and the frame context in drone_tracker_node.cpp), so that
+    // the gimbal loop sees the same thing in simulation and on the vehicle; it holds for any
+    // tracker that measures boxes in this camera (the vehicle's tracker is not that package,
+    // 2026-12-15):
+    //   - the rotation is the /fpv/gimbal sample NEAREST to the box's stamp (a real camera has
+    //     no capture-time pose; until 2026-11-30 the simulator tracker published a
     //     /fpv/target_los computed from the image's true capture pose, a path the vehicle never
     //     takes),
     //   - ray = [1, -(u - cx)/fx, -(v - cy)/fy] in camera FLU: pitch down positive, yaw left

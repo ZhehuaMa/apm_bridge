@@ -247,12 +247,21 @@ namespace custom_link_bridge
                         previous_mode = mode;
                         roll_hold_active_ = false;
                     }
-                    double roll, pitch, yaw;
-                    tf2::Matrix3x3(enu).getRPY(roll, pitch, yaw);
-                    const double bank = mode == apm_bridge::GimbalMode::MISSION ? missionBank(body, enu) : roll;
-                    if (!roll_hold_active_ && std::abs(bank) > cfg_.roll_hold_enter_deg * M_PI / 180.0)
+                    // MISSION 的滚转轴随动 (多轴机型) 用图像左相对水平左的坡角 (既有实现;
+                    // 真机喂的是 -cam_angle[0], 载机带俯仰时两者不同, 本次未动)。
+                    const double bank = mode == apm_bridge::GimbalMode::MISSION ? missionBank(body, enu) : 0.0;
+                    // 单轴滚转保护的输入与真机同一量: vendor cam_angle[0] = 云台俯仰轴 (相机 Y,
+                    // 图像左) 相对水平面的倾角 —— 单轴云台下就是载机 Y 轴的倾角, 与关节角无关
+                    // (2026-12-14 台架: 俯仰 95°/110° 时 cam_angle[0] 仍是底座的 -4°)。不能用相机
+                    // 姿态的 ZYX 欧拉滚转 (绕光轴): 光轴在世界天顶 ±10° 内被放大 (坡度 28–33° 就
+                    // 过 75° 门限), 过顶后折叠成 180° —— 相机过顶时任务结束交给 HORIZON 会误触发
+                    // 保护, 相机停在天顶不回平, 而真机回平。
+                    const tf2::Matrix3x3 camera_world(enu);
+                    const double protection_roll = std::atan2(camera_world[2][1],
+                        std::hypot(camera_world[0][1], camera_world[1][1]));
+                    if (!roll_hold_active_ && std::abs(protection_roll) > cfg_.roll_hold_enter_deg * M_PI / 180.0)
                         roll_hold_active_ = true;
-                    else if (roll_hold_active_ && std::abs(bank) < cfg_.roll_hold_exit_deg * M_PI / 180.0)
+                    else if (roll_hold_active_ && std::abs(protection_roll) < cfg_.roll_hold_exit_deg * M_PI / 180.0)
                         roll_hold_active_ = false;
                     const bool protection = cfg_.model == xfrobot::GimbalModel::C20S && roll_hold_active_;
                     tf2::Quaternion relative(0, 0, 0, 1);
@@ -310,7 +319,9 @@ namespace custom_link_bridge
                     {
                         // MISSION 俯仰窗口速率门控 (vendor 同款): 以实测关节位置判定,
                         // 只拦朝界外方向的目标, 允许回界 —— 接管瞬间窗外姿态平滑收敛
-                        // 而非阶跃到边界。
+                        // 而非阶跃到边界。窗口边界 (missionJointMin/MaxDeg) 是相机相对机身
+                        // 的 FLU 俯仰窗口经 mount 换算到的关节域, 与真机门控同一条边界;
+                        // 实测关节同样带 mount, 所以仿真与真机在同一个安装下行为一致。
                         const double measured = measured_joints[1];
                         if (measured <= cfg_.missionJointMinDeg() && target_joints[1] < measured)
                             target_joints[1] = measured;
