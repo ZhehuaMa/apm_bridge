@@ -42,9 +42,9 @@ using namespace xfrobot;
 
 // 相机姿态合成时戳对齐门控 (2026-11-09 加固): FC 姿态与云台编码器反馈是两条独立流,
 // 直接拼不同时戳的采样会把合成相机姿态旋转 omega*skew (旧 200ms 门控下 180deg/s 即 36deg);
-// 机体滚转时该错位正是 j*sin(roll) 虚假方位的来源之一 (2026-11-08 拦截滚转发散的真机同类,
-// AirSim 侧对应 /fpv/gimbal 实测姿态修复 c96e375)。skew <= DIRECT 直接合成; <= MAX 用与姿态
-// 同帧的 FC 陀螺前推对齐到编码器时戳 (残余误差 = 陀螺零偏*skew); 超过 MAX 判无效不合成。
+// Timestamp skew can produce an apparent yaw error during body roll. Compose directly at or
+// below DIRECT. Up to MAX, use the FC gyro from the attitude sample to advance the pose to the
+// encoder timestamp. Above MAX, discard the sample.
 #define COMPOSE_SKEW_DIRECT_MS 5   // 低于此时戳错位直接合成 (旋转误差可忽略)
 #define COMPOSE_SKEW_MAX_MS 100    // 超过此错位不再合成 (前推亦不覆盖)
 
@@ -827,11 +827,8 @@ void GimbalControl::run()
                     std::lock_guard<std::mutex> lock(mtx);
                     feedback_stamp = std::chrono::steady_clock::now();
                     orientation_stamp = node ? node->now() : rclcpp::Clock().now();
-                    // 时戳对齐后再合成 (2026-11-09 加固): FC 姿态与编码器采样来自独立流,
-                    // 拼不同时戳的样本会把相机姿态旋转 omega*skew, 滚转下即 j*sin(roll)
-                    // 虚假方位 (2026-11-08 拦截滚转发散的真机同类)。小错位直接合成;
-                    // 常规抖动用同帧 FC 陀螺把姿态前推到编码器时戳 (残余 = 陀螺零偏*skew);
-                    // 大错位/无陀螺判无效, 宁缺毋错。
+                    // Align the independently sampled FC attitude and encoder feedback before
+                    // composing the camera pose. Timestamp skew can look like yaw during roll.
                     tf2::Quaternion body_attitude = vehicle_orientation;
                     camera_pose_valid = vehicle_stamp != std::chrono::steady_clock::time_point{};
                     if (camera_pose_valid)

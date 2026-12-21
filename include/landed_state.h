@@ -37,8 +37,8 @@ inline const char *landedStateName(LandedState state)
 /// (已是 IN_AIR 时不再重复判起飞); 候选须持续 takeoff_confirm_time / landing_confirm_time 才
 /// 改变状态; 未解锁一律 ON_GROUND。地面参考沿用仿真路径原来的定义: 未解锁期间逐帧取当前滤波高度,
 /// 解锁后冻结 (真机原先没有参考, 见下)。
-/// 改的是两个输入量的噪声 (2026-12-08: 仿真里解锁后停在发射架上约 5% 的架次被判成 IN_AIR,
-/// 拦截节点因此不助推):
+/// The 2026-12-08 update addressed input noise. Roughly 6% of simulator runs reported IN_AIR
+/// while the vehicle was armed and stationary on the tray.
 ///   - 高度低通: altitude_ema_window 个中频帧的 EMA (α = 2/(N+1), 与 ThrottleShaper 相同的窗口
 ///     参数化; < 2 = 不滤波)。仿真气压高度每个环境帧 (20 Hz) 独立噪声 σ ≈ 0.23 m, 原来的 20 帧
 ///     EMA 只把它减半, 门限 0.10 m 就落在噪声里; 地面参考取的是其中一帧, 误差同量级。

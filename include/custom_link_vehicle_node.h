@@ -53,9 +53,9 @@ namespace custom_link_bridge
 {
     /// Betaflight 自定义高频链路 (USE_CUSTOM_LINK) 版机载桥接节点。
     ///
-    /// 与 msp_bridge::MspVehicleNode (已移除) 对外接口完全一致：话题名、消息
-    /// 类型、控制量语义、RC 触发逻辑不变，下游 (drone_interceptor /
-    /// airsim_tracker) 无需改动。链路升级为固件侧专用二进制协议：
+    /// Preserves the former msp_bridge::MspVehicleNode ROS interface, including topic names,
+    /// message types, control command semantics, and RC triggers. The link uses the firmware's
+    /// custom binary protocol:
     ///   - 遥测 200/100/10 Hz 与 GPS 有效时的 100 Hz 里程计，带 FC 时间戳，四时间戳软同步换算
     ///     到主机时基（取代 MSP 的事务中点估计）
     ///   - 控制直发角速度 + 油门 (0x20)，取代 MSP_SET_RAW_RC 摇杆量映射
@@ -201,8 +201,7 @@ namespace custom_link_bridge
         void armCallback(const std_msgs::msg::Bool::SharedPtr msg);
         void offboardCallback(const std_msgs::msg::Bool::SharedPtr msg);
         void rcTriggerUpdate(const uint16_t *channels, size_t count);
-        // 视觉锁定迟滞判定: 当前锁定, 或距最近一次锁定不足 TRACKING_HOLDOVER_S。
-        // 供 MISSION 脉冲发射条件使用 (tracker 丢失->重捕的空档不拒发)。
+        // Accept a MISSION trigger if vision is locked or was locked within TRACKING_HOLDOVER_S.
         bool visionLockHoldover() const;
 
         // ---- 链路回调 (读取线程上下文) ----
@@ -280,10 +279,8 @@ namespace custom_link_bridge
         std::atomic_bool armed{false};
         std::atomic_uint8_t landed_state{mavros_msgs::msg::ExtendedState::LANDED_STATE_UNDEFINED};
         std::atomic_bool in_tracking{false};
-        // 最近一次视觉锁定为 true 的时刻 (节点时钟秒)。MISSION 脉冲判定用迟滞宽限:
-        // tracker 丢失->重捕期间 /fpv/tracker_state 短暂离开 2 (nanotrack 惯性耗尽到
-        // 重初始化, 实测 ~0.3-0.7 s), 单采样门控会在脉冲判定瞬间恰好拒发
-        // (2026-11-09 orbit 4.5 m/s 发射失败)。0 = 从未锁定。
+        // Most recent vision lock in node-clock seconds. The trigger can use this timestamp
+        // during the tracker's 0.3-0.7 s reacquisition gap. Zero means no lock has been seen.
         std::atomic<double> tracking_hold_s{0.0};
         std::atomic_bool radar_tracking{false};
         std::atomic_bool in_mission{false};

@@ -211,10 +211,8 @@ namespace custom_link_bridge
                     // faster than the mount can follow, body^-1 * camera contains roll/yaw
                     // components OFF the manifold, and the no-yaw joint extraction absorbs
                     // them into the pitch angle — the reconstructed attitude then diverges
-                    // from the real camera (observed ~2x angular exaggeration of camera
-                    // error at |roll| > 60 deg, 2026-11-08 intercept runs). Consumers that
-                    // derotate image measurements with this stream (interceptor UKF) and the
-                    // mission camera-error supervision must see the measured attitude.
+                    // from the real camera. Publish the measured camera attitude so consumers
+                    // can use it to remove camera rotation from image measurements.
                     const tf2::Quaternion measured_enu = enu;
                     const auto vehicle_response = client.call("simGetVehiclePose", vehicle_);
                     const auto vehicle_pose = vehicle_response.get().as<ObjectMap>();

@@ -330,7 +330,7 @@ CustomLinkVehicleNode::CustomLinkVehicleNode()
     mission_state_sub = this->create_subscription<std_msgs::msg::Bool>(
         "/fpv/mission_state", 1,
         [this](const std_msgs::msg::Bool::SharedPtr msg) {
-            // 拦截器结束任务（True→False）同样联动退出 OFFBOARD（与 OFF 触发帧双保险）。
+            // A falling mission-state edge requests MANUAL independently of the OFF trigger.
             if (in_mission.exchange(msg->data) && !msg->data && client)
             {
                 client->setOffboardRequest(false);
@@ -379,10 +379,8 @@ CustomLinkVehicleNode::CustomLinkVehicleNode()
     // filter. In the simulator this replaces a LOS computed from the image's true capture pose,
     // a path the vehicle never takes.
     //
-    // The box is measured in pixels, so the derivation needs the camera intrinsics. They are
-    // drone_interceptor's camera.* parameters and rules (camera_intrinsics.h), so both nodes are
-    // configured alike and refuse the same mistakes. They matter only to a gimbal that tracks a
-    // target: for one, neither camera.fov_deg nor camera.intrinsics being valid stops the node.
+    // A gimbal that tracks a target needs the intrinsics of the tracker's images. The node
+    // resolves them from camera.intrinsics or camera.fov_deg at startup.
     if (!this->has_parameter("gimbal.los_timeout"))
         this->declare_parameter<double>("gimbal.los_timeout", 0.3);
     apm_bridge::declareCameraParameters(*this);
@@ -481,8 +479,7 @@ CustomLinkVehicleNode::CustomLinkVehicleNode()
             }
             else if (msg->frame_id == "MISSION")
             {
-                // 进入 MISSION 联动：请求飞控进入 OFFBOARD（modeReq=2，HOST_CONTROL
-                // 帧随控制流携带），拦截弹控制帧即刻获得权限，不再依赖 AUX2 开关。
+                // MISSION requests OFFBOARD through the HOST_CONTROL stream (modeReq=2).
                 if (client)
                 {
                     client->setOffboardRequest(true);
@@ -925,9 +922,8 @@ void CustomLinkVehicleNode::handleSlow(const custom_link::protocol::PayloadSlow 
     client->setOffboardFeedback(
         (p.mode_flags & custom_link::protocol::mode::OFFBOARD) != 0);
 
-    // 起桨/落桨边沿驱动下游：从未起桨到起桨发布 ON 触发 Tracker，从起桨到
-    // 未起桨发布 OFF 停止 Tracker 与 Interceptor（0x12 10 Hz，边沿单次发布；
-    // 自身的 gimbal_trigger_sub 订阅会同步产生云台 AIM/中止请求）。
+    // Publish ON once on arming and OFF once on disarming (0x12 status at 10 Hz).
+    // The bridge's trigger subscriber also uses these events to request AIM or abort the gimbal.
     if (now_armed != was_armed)
     {
         std_msgs::msg::Header trigger;
@@ -1158,7 +1154,7 @@ void CustomLinkVehicleNode::publishState(uint32_t mode_flags, bool is_armed)
     const uint8_t landed_code = static_cast<uint8_t>(landed);
     if (landed_state.exchange(landed_code) != landed_code)
     {
-        // 每次变化记一行 (含当时的输入量): 没有地面发射判定的架次靠它归因
+        // Log the height and vertical speed used for each landed-state transition.
         RCLCPP_INFO(this->get_logger(), "Landed state -> %s (%s, %s)",
                     apm_bridge::landedStateName(landed), landedHeightText(landed_detector).c_str(),
                     landedSpeedText(landed_detector).c_str());
@@ -1546,11 +1542,10 @@ bool CustomLinkVehicleNode::visionLockHoldover() const
 
 void CustomLinkVehicleNode::rcTriggerUpdate(const uint16_t *channels, size_t count)
 {
-    // RC 触发脉冲（>0.5 s 保持判定、单次锁存、释放复位）只负责 MISSION 的
-    // 启动与停止：任务中脉冲 = 停止（DISMISS，仅解除拦截控制，Tracker 保持
-    // 运行，联动退出 OFFBOARD）；空闲且视觉/雷达锁定时脉冲 = 触发（MISSION，
-    // 联动进入 OFFBOARD）。Tracker 的启停由起桨/落桨边沿自动发布的 ON/OFF
-    // 负责（handleSlow），不再由脉冲翻转。AirSim 未解锁时的脉冲仅启动视觉预览。
+    // An RC pulse held for more than 0.5 s publishes DISMISS during a mission or MISSION when
+    // idle with a qualifying vision or radar lock. The channel must drop before another pulse
+    // can be accepted. Arming and disarming publish the tracker ON and OFF events in handleSlow.
+    // In AirSim, a pulse while disarmed publishes ON for vision preview.
     static rclcpp::Time last_triggered_time;
     static bool toggled = false;
 
@@ -1590,17 +1585,14 @@ void CustomLinkVehicleNode::rcTriggerUpdate(const uint16_t *channels, size_t cou
                 {
                     RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
                         "Trigger pulse ignored: no vision/radar lock and no mission running");
-                    // 拒绝时不消耗脉冲锁存: 重置后在持续高电平下, 下一个 >=0.5 s 保持
-                    // 窗口自动重试, 视觉锁定恢复 (tracker 丢失->重捕典型 0.3-0.7 s) 即补发,
-                    // 无需飞行员/测试脚本重新完整打一个脉冲 (2026-11-09 发射失败根因之一)。
+                    // Reset the pulse latch so the bridge can retry while the channel stays high.
                     last_triggered_time = rclcpp::Time(0);
                     toggled = false;
                     return;
                 }
                 if (msg->frame_id == "MISSION")
                 {
-                    // 触发瞬间的落地判定及其输入量: 拦截节点只在此刻读一次落地状态决定是否助推,
-                    // 没有地面发射判定的架次靠这一行归因 (批处理按 "Tracker Triggered : MISSION" 子串匹配)。
+                    // Log the landed state and its inputs at the MISSION trigger.
                     RCLCPP_INFO(this->get_logger(),
                                 "Tracker Triggered : MISSION (vision=%d radar=%d; landed %s, %s, %s)",
                                 in_tracking.load(), radar_tracking.load(),

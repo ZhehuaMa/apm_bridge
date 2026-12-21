@@ -7,13 +7,10 @@ custom_link_bridge:
     channel_trigger: 7 # CH8 / AUX4, zero-based; matches sitl_joystick.py.
     battery.capacity_mah: 0.0
 
-    # Camera intrinsics of the images the tracker measures its boxes in. The same parameters and
-    # rules as drone_interceptor's camera block - but the VALUES here are the simulator's: that
-    # package's config/relative_imm_ukf_params.yaml is the real machine's profile since
-    # 2026-12-07 (real camera 1920x1200 / 71.51 deg), and the AirSim mission writes the node's
-    # camera from --img-w/--img-h/--hfov for a simulator flight. Do not copy them across.
+    # Camera intrinsics for the simulated images the tracker uses. Match these values to the
+    # AirSim camera's resolution and horizontal field of view.
     # The MISSION gimbal loop derives the target line of sight from the box centre in px.
-    # Intrinsics source - exactly one must be valid, or the node refuses to start:
+    # Provide a valid matrix or horizontal field of view for a tracking gimbal:
     #   fov_deg:     horizontal FOV in (0,180): fx = fy = (width_px/2) / tan(fov/2), principal
     #                point at the image centre. 0.0 = unset.
     #   intrinsics:  9-element row-major K matrix [fx 0 cx; 0 fy cy; 0 0 1], used directly; it
@@ -95,10 +92,10 @@ custom_link_bridge:
       control_timeout: 0.5
     # Landed-state detection (landed_state.h). The airborne threshold has to stand well above what it
     # compares: the simulator's barometric altitude carries independent noise of ~0.23 m per environment
-    # frame (20 Hz), ~0.06 m after the 100-frame EMA below, and the launcher keeps tracking the target
-    # after arming, which really lifts the craft 2-6 cm. Until 2026-12-07 this was 0.1 / 0.05 with a
-    # 20-frame EMA and a frame-to-frame vertical speed: about 5% of the flights parked armed on the
-    # launcher were declared IN_AIR, and the interceptor flew them without the launch boost.
+    # frame (20 Hz) and ~0.06 m after the 100-frame EMA below. In the recorded runs, tray motion
+    # also raised the vehicle by 2-6 cm after arming. Until 2026-12-07 the thresholds were 0.1 m and
+    # 0.05 m with a 20-frame EMA and frame-to-frame vertical speed. Roughly 6% of runs reported
+    # IN_AIR while the armed vehicle was still on the tray.
     # 0.5 m is the real vehicle's value. The landing threshold is 0.3 m because a return-to-home landing
     # rests 0.19 m above the tray (ON_GROUND returns 2-3 s after touchdown).
     landed:

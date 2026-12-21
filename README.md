@@ -1,5 +1,9 @@
 # apm_bridge
 
+`apm_bridge` connects ROS 2 software modules to Betaflight flight controllers,
+gimbals, and simulators. It carries commands, telemetry, and state updates
+between these components.
+
 Hardware and AirSim SITL use **the same `CustomLinkVehicleNode` executable** and
 the same **custom Betaflight protocol**. No MSP is used by the SITL implementation.
 The existing hardware launch/link interfaces are preserved; actuated gimbals now
@@ -349,20 +353,15 @@ overriding AIM. The tracker example settings have been updated.
 it the simulator keeps the WORLD orientation that each `simSetCameraPose`
 meant at the time of the call, following it through a first-order servo, as a
 stabilizing gimbal does. Without it the camera is rigid in the airframe between
-this node's 42 Hz commands and the body rotation drags it off its line of
-sight (about 20 ms x pitch rate: 1-2 deg in the endgame of the interceptor
-scenario, `drone_interceptor/tools/airsim_diag/camera_drag.py`).
+this node's 42 Hz commands, so airframe rotation shifts the camera's line of sight.
 
 **World camera orientations** (`airsim.world_orientation_commands: true`, off
 by default; on in `sitl_parameters.yaml`): with it MISSION and HORIZON hand the
 simulator the camera's world orientation (RPC `simSetCameraOrientationWorld`,
 into that gimbal plant) instead of a relative pose. A relative pose is
 interpreted against the airframe's pose when the call lands, while this loop
-computed it from a pose read one or two RPC earlier, so the airframe's
-rotation in between (10-15 ms x body rate) still went into the pointing:
-measured as a lag of +5 ms (median, upper quartile +12 ms) with relative poses,
--2.6 ms (quartiles -2.8..-2.2) with world orientations, in the interceptor
-scenario (2026-11-27, `drone_interceptor/tools/airsim_diag/camera_drag.py`).
+computed it from an earlier pose read. Airframe rotation between the read
+and the command therefore shifts the resulting camera orientation.
 With the airframe still, both paths put the camera in the same orientation;
 with the airframe turning 15 deg between the read and the landing, a relative
 pose is 15 deg off where this loop meant and a world orientation is not
@@ -391,21 +390,16 @@ lifecycle; the bridge both consumes and publishes them:
 
 | frame_id | Published by the bridge when | Bridge reaction on receipt |
 | --- | --- | --- |
-| `ON` | FC **arming** edge (props spin up), or an AirSim RC preview pulse while disarmed | gimbal AIM request; tracker starts |
-| `OFF` | FC **disarming** edge | gimbal abort; tracker + interceptor stop; **requests MANUAL** |
-| `MISSION` | RC trigger pulse while vision/radar is locked and no mission runs | **requests OFFBOARD** |
-| `DISMISS` | RC trigger pulse while a mission runs | interceptor cancels control, **tracker keeps running**; **requests MANUAL** |
+| `ON` | FC **arming** edge, or an AirSim RC preview pulse while disarmed | Requests gimbal AIM |
+| `OFF` | FC **disarming** edge | Requests gimbal abort and **MANUAL** |
+| `MISSION` | RC trigger pulse while vision/radar is locked and no mission runs | Requests **OFFBOARD** |
+| `DISMISS` | RC trigger pulse while a mission runs | Requests gimbal abort and **MANUAL** |
 
-The interceptor cancels interception control on either `OFF` or `DISMISS`;
-`OFF` additionally stops the tracker (disarm edge), while `DISMISS` is the
-pilot's stop pulse - vision stays up so a later pulse can re-trigger once
-still locked.
+The tracker starts on `ON`, stops on `OFF`, and continues running on `DISMISS`.
 
-Additionally, `/fpv/mission_state` falling `true -> false` (the interceptor
-terminated) requests MANUAL as well, so host authority is released even if no
-`OFF` frame is sent. The OFFBOARD/MANUAL requests are the same `mode_req`
-transitions as the explicit `~/offboard` topic below - entering a mission no
-longer requires the pilot's OFFBOARD aux switch.
+A `true` to `false` transition on `/fpv/mission_state` also requests MANUAL.
+These requests use the same `mode_req` transitions as the `~/offboard` topic
+described below.
 
 The RC trigger pulse uses `channel_trigger`. The hardware YAML selects CH10/AUX6
 (zero-based index 9), and the SITL YAML selects CH8/AUX4 (index 7). Hold the
@@ -468,9 +462,8 @@ for a box without any `/fpv/gimbal` sample, a repeated or non-increasing stamp,
 a stamp ahead of the clock, a box older than `gimbal.los_timeout`, or a line of
 sight outside the forward camera hemisphere.
 
-The camera intrinsics are drone_interceptor's `camera.*` parameters and rules
-("Camera intrinsics" below): the same names, the same derivation, the same refusals,
-so both nodes are configured alike.
+The bridge uses the `camera.*` parameters below to convert box coordinates to
+a line of sight. Set them for the image size and crop the tracker uses.
 
 The trackers still publish `/fpv/target_los` (`geometry_msgs/msg/TwistStamped`:
 `twist.linear.y/z` the same pitch/yaw, `twist.angular.y/z` the same rates,
@@ -480,10 +473,9 @@ columns of its trajectory log. This node does not.
 
 ### Camera intrinsics
 
-The same parameters and rules as drone_interceptor
-(`InterceptorNodeRelativeIMMUKF::resolve_camera_intrinsics`; the port is
-`include/camera_intrinsics.h`, pinned to the same values and error texts by
-`camera_intrinsics_test`):
+`include/camera_intrinsics.h` defines how the bridge resolves the focal lengths
+and principal point (where the optical axis meets the image plane).
+`camera_intrinsics_test` checks the resolved values and validation errors.
 
 | Parameter | Default | Meaning |
 | --- | --- | --- |
@@ -491,7 +483,8 @@ The same parameters and rules as drone_interceptor
 | `camera.fov_deg` | 0.0 | Horizontal field of view in degrees, in (0, 180): `fx = fy = (W / 2) / tan(fov / 2)`, principal point at the image centre. 0.0 = unset |
 | `camera.intrinsics` | `[]` | The 9-element row-major K matrix `[fx 0 cx; 0 fy cy; 0 0 1]`, used directly; it takes precedence when both are set. Default `[]` = unset |
 
-Exactly one source must be valid; otherwise the node refuses to start with
+Provide a valid matrix or horizontal field of view. If both are set, the bridge
+validates and uses the matrix. With neither set, the node refuses to start with
 `camera intrinsics unresolved: set camera.fov_deg to a horizontal FOV in (0,180) or
 camera.intrinsics to the 9-element row-major K matrix [fx 0 cx; 0 fy cy; 0 0 1]`. A
 matrix needs 9 entries, a finite positive `fx`/`fy`, and a finite `cx`/`cy` inside
@@ -499,19 +492,14 @@ the image. A nonzero skew entry and a last row other than `[0 0 1]` are ignored 
 a warning; there is no lens-distortion model. What was resolved is logged once:
 `Camera intrinsics (fov_deg | intrinsics matrix): fx= fy= cx= cy= (WxH)`.
 
-One difference from drone_interceptor: the bridge needs the intrinsics only for a
-gimbal that tracks a target (serial gimbal, or the AirSim gimbal when
-`airsim.gimbal_enabled` is true), because only the MISSION loop reads the box. With
-a fixed-pitch strapdown camera or no gimbal at all the parameters are declared but
-not required.
+The bridge requires intrinsics when the gimbal tracks a target. This applies to
+the serial gimbal and the AirSim gimbal when `airsim.gimbal_enabled` is true.
 
-`parameters/sitl_parameters.yaml` carries the AirSim camera "0" (1536x960 at 72 deg,
-as `airsim_tracker`'s `camera.fov_deg` / `camera.width_px` / `camera.height_px`);
-`parameters/custom_link_parameters.yaml` the vehicle camera's matrix from
-`balloon_tracker_params.yaml` (MV-IMX265M, 6.0 mm, 3.45 um, 1520 -> 960 px:
-`fx = fy = 6.0 * 1000 / 3.45 * 960 / 1520`), which must equal the tracker's start-up
-line `Camera Intrinsics: fx= fy= px= py=`. Keep each block identical to the
-`camera:` block of the interceptor's parameter file for the same vehicle.
+`parameters/sitl_parameters.yaml` configures AirSim camera `0` at 1536 × 960
+with a 72° horizontal field of view. `parameters/custom_link_parameters.yaml`
+configures the hardware camera at 1920 × 1200 with a 71.51° horizontal field of
+view. Update the bridge and tracker together when the lens, resolution, or crop
+changes.
 
 ### Fixed-pitch strapdown camera
 
@@ -653,13 +641,10 @@ inserts it into its attitude solution at that attitude time and announces it in 
 `/fpv/attitude_increment` (`geometry_msgs/Vector3Stamped`, rad). Its stamp is
 `at_us` mapped onto the host clock: the client maps the first 4 bytes of every
 frame, and in this frame they are the attitude time, so the stamp lies a few ms
-BEFORE the latest IMU message - by design. A consumer that integrates the
-`/mavros/imu/data` gyro on its own (the guidance node's strapdown attitude)
-inserts the rotation at that time between its own integration steps; adding it
-to the current attitude leaves part of the rotation behind in a roll-pitch
-manoeuvre. The frame does not go through `TelemetryStampGuard`: its stamp is an
-attitude time, not a sample time. See
-`drone_interceptor/src/attitude_increment_inserter.h`.
+before the latest IMU message. A consumer that integrates the
+`/mavros/imu/data` gyro can apply the rotation at the increment's timestamp
+between its own integration steps. The bridge bypasses `TelemetryStampGuard`
+for this frame because the timestamp identifies the attitude being corrected.
 
 ### CLI read/write service (`/fpv/cli`)
 
@@ -782,10 +767,9 @@ stay at or above `landed.airborne_altitude` for `landed.takeoff_confirm_time`
 to declare `IN_AIR` (climbing at ≥ 0.05 m/s, or 0.2 m above the threshold), and
 at or below `landed.landing_altitude` with a vertical speed under 0.35 m/s for
 `landed.landing_confirm_time` to return to `ON_GROUND`. The ground reference is
-the filtered height of the last disarmed frame, frozen when the FC arms. The
-interceptor node reads the state once, at its MISSION trigger: `ON_GROUND`
-there arms the launch boost. `/fpv/altitude` always carries the FC's original
-barometric altitude (absolute in the simulator).
+the filtered height of the last disarmed frame, frozen when the FC arms.
+`/fpv/altitude` always carries the FC's original barometric altitude, which is
+absolute in the simulator.
 
 The inputs were changed on 2026-12-08 (the simulator's barometer carries
 independent noise of about 0.23 m per 20 Hz environment frame):
@@ -818,13 +802,11 @@ until the next disarm. The real vehicle's previous code happened to return
 `IN_AIR` there (0.7 m or more above its zero); an in-air disarm is not a
 landing.
 
-Until 2026-12-07 the simulator profile ran 0.10 / 0.05 m with a 20-frame EMA
-and the frame-to-frame speed. Armed and parked on the launcher, about 5% of
-the flights were declared `IN_AIR` (79 flights: acceptance 0/22, latch 1/22,
-fast 1/18, user 3/17; the launcher keeps tracking the target after arming and
-lifts the craft 2–6 cm) and the interceptor flew them without the launch
-boost. With the values now in the profiles, the unit test's Monte Carlo has
-no such flight in 20000 simulator flights armed for 6.2 s and none in 3000
+Until 2026-12-07 the simulator profile used thresholds of 0.10 m and 0.05 m,
+a 20-frame EMA, and frame-to-frame vertical speed. The bridge reported
+`IN_AIR` in 5 of 79 runs while the vehicle was still armed on the tray.
+With the current values, the randomized unit test reports no false `IN_AIR`
+states in 20,000 simulator runs armed for 6.2 s or in 3,000 runs
 armed for 156 s; with the real-vehicle profile's parameters and 0.08 m of
 white noise on every medium frame it has none in 1000. The real barometer is
 not modelled there: it updates far slower than the medium frames (the EMA
@@ -839,11 +821,10 @@ above and the simulator's noise; `landed_state_test --stats` prints the rates.
 
 ### Bench check of the real-vehicle settings
 
-The real-vehicle settings have unit tests only. Before the first field launch,
-props off: power up (or zero) the FC on the floor, wait 15 s, then put the
-craft on a bench at least 1 m above that spot, so that `/fpv/altitude` reads
-about +1 m. Start the bridge, the interceptor and the tracker before arming,
-the interceptor with `launch.enable:=true`.
+The real-vehicle settings have unit tests only. With the propellers removed,
+power up (or zero) the FC on the floor and wait 15 s. Move the craft to a bench
+at least 1 m above that spot so `/fpv/altitude` reads about +1 m. Start the bridge
+before arming.
 
 1. Bridge start: `Landed-state detection: ... (height above the disarmed
    reference); altitude EMA over 20 frame(s); vertical speed over a 0.30 s
@@ -851,19 +832,17 @@ the interceptor with `launch.enable:=true`.
 2. Arm. No further `Landed state ->` line for at least 60 s at idle, and
    `/mavros/extended_state` is 1 throughout. Note the idle peak-to-peak of
    `/fpv/altitude` (the unit tests assumed 0.08 m of white noise).
-3. Trigger MISSION. The bridge line reads `landed ON_GROUND, baro height`
+3. With a qualifying lock as described under [Tracker trigger](#tracker-trigger-fpvtracker_trigger),
+   send the RC trigger pulse. The bridge line reads `landed ON_GROUND, baro height`
    within ±0.1 m `above the disarmed reference` while `/fpv/altitude` still
-   reads about +1 m; the interceptor logs `Ground launch detected` and, with
-   the craft standing still, `Launch boost ended at ... at the timeout`.
-4. Fallback: relaunch the bridge while the FC is armed. Within 0.5 s:
+   reads about +1 m.
+4. Restart the bridge while the FC is armed to check the fallback reference.
+   Once the airborne condition has held for 0.5 s, the bridge logs
    `Landed state -> IN_AIR (baro height 1.0x m above the FC's baro zero ...)`.
-   A trigger reads `landed IN_AIR` and the interceptor logs `Landed state at
-   the trigger: IN_AIR`; disarming returns `ON_GROUND`.
+   Disarming returns `ON_GROUND`.
 
-The bench cannot show landing detection (offline: `ON_GROUND` 1.2–1.5 s after
-touchdown), vibration in flight, or the in-air re-arm case above. For the
-first field launches: craft on the tray and the bridge running before arming,
-and count `Ground launch detected` per flight.
+The offline test reports `ON_GROUND` 1.2–1.5 s after touchdown. Landing detection,
+in-flight vibration, and in-air re-arming are outside the bench check's scope.
 
 ## Motor RPM feedback
 

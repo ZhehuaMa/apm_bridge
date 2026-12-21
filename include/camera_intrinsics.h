@@ -10,9 +10,7 @@ namespace apm_bridge
 {
     // Camera intrinsics of the images the tracker measures its boxes in. The target line of sight
     // is derived from a box centre in pixels (target_los.h), so it needs the focal length and the
-    // principal point. These are drone_interceptor's parameters and rules, unchanged
-    // (InterceptorNodeRelativeIMMUKF::resolve_camera_intrinsics): both nodes are configured the
-    // same way and refuse the same mistakes.
+    // principal point for the same image dimensions and crop the tracker uses.
     //   camera.width_px, camera.height_px   image size in px; both must be positive
     //   camera.fov_deg       horizontal field of view in degrees, in (0, 180):
     //                         fx = fy = (W / 2) / tan(fov / 2), principal point at the image
@@ -98,12 +96,11 @@ namespace apm_bridge
     }
 
     // Declares camera.width_px / camera.height_px / camera.fov_deg / camera.intrinsics when the
-    // node does not have them yet, with drone_interceptor's defaults (640 x 480, FoV unset, no
-    // matrix). Definition: src/camera_intrinsics.cpp.
+    // node does not have them yet. Defaults are 640 x 480 with the FoV and matrix unset.
+    // Defined in src/camera_intrinsics.cpp.
     void declareCameraParameters(rclcpp::Node &node);
 
-    // Reads them, resolves them with resolveCameraIntrinsics() and logs the result and what was
-    // ignored the way drone_interceptor does. An invalid configuration throws
-    // std::invalid_argument, so the node does not start with it.
+    // Reads the parameters, resolves them with resolveCameraIntrinsics(), and logs the result
+    // and ignored values. An invalid configuration throws std::invalid_argument during startup.
     CameraIntrinsics cameraIntrinsicsFromParameters(rclcpp::Node &node);
 }

@@ -1,6 +1,5 @@
-// Camera intrinsics from drone_interceptor's camera.* parameters (include/camera_intrinsics.h).
-// The rules are drone_interceptor's (resolve_camera_intrinsics); this pins each of them to the
-// value or the error the interceptor node produces for the same input.
+// Checks the camera intrinsics resolver in include/camera_intrinsics.h against expected
+// calibration values and validation errors.
 //
 // g++ -std=c++17 -O1 -Wall -Wextra -Werror -I include test/camera_intrinsics_test.cpp -o /tmp/cit && /tmp/cit
 #include "camera_intrinsics.h"
@@ -66,7 +65,7 @@ namespace
         check(c.width_px == 1536 && c.height_px == 960, "image size kept");
         check(!c.from_matrix, "resolved from fov_deg");
         check(!notes.skew_ignored && !notes.last_row_ignored && notes.overridden_fov_deg == 0.0, "nothing to note");
-        // An odd size: the interceptor's formula, written independently (half the FoV in radians)
+        // An odd image size checks that the centre coordinates retain the half pixel.
         const CameraIntrinsics odd = resolve(1001, 333, 47.3);
         check(close(odd.fx, 500.5 / std::tan(0.5 * 47.3 * M_PI / 180.0), 1e-15), "fx = (W/2) / tan(fov/2) for any size");
         check(odd.cx == 500.5 && odd.cy == 166.5, "centre = W/2, H/2 (not rounded)");

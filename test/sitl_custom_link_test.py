@@ -14,7 +14,7 @@ custom_link_bridge_node over TCP, and finally exercises:
   6. host disarm        : ~/arm false disarms the FC
   7. arm-edge trigger   : STATUS_ARMED edges auto-publish /fpv/tracker_trigger
                           ON (props spinning -> tracker start) and OFF (props
-                          stopped -> tracker + interceptor stop)
+                          stopped -> tracker stop)
   8. CLI read/write     : /fpv/cli service -> 0x24/0x15 -> the firmware's real
                           settings engine: get/set/readback/restore, range and
                           unknown-name errors, multi-chunk INFO reassembly
@@ -403,8 +403,8 @@ def main():
         observer.arm_pub.publish(Bool(data=False))
         results["host_disarm"] = wait_for(
             "disarmed", lambda: not observer.state.armed, timeout=5)
-        # 落桨边沿：无论上锁发生在看门狗释放还是显式 host disarm，桥都必须
-        # 自动发布 tracker OFF（停止 Tracker 与 Interceptor）
+        # The bridge publishes tracker OFF on the disarm edge, whether the watchdog or an
+        # explicit host command caused disarming.
         results["disarm_edge_trigger_off"] = wait_for(
             "tracker OFF on the disarm edge",
             lambda: observer.trigger_received("OFF", disarm_window), timeout=5)

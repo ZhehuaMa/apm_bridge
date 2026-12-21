@@ -29,7 +29,7 @@ def test_rc_pulse_starts_and_stops_mission_only(tmp_path, monkeypatch, airsim_pr
     """AUX4 pulse semantics: a >=0.5 s hold publishes MISSION when vision is
     locked (or was locked within the last second: TRACKING_HOLDOVER_S covers
     the tracker's lost -> re-initialize gap) and no mission runs, DISMISS while
-    a mission runs (interception is cancelled, the tracker keeps running), and
+    a mission runs (the tracker keeps running), and
     nothing without a lock - the tracker start/stop stays with the arm edges. A
     refused pulse is not consumed: it is re-attempted every 0.5 s while the
     channel stays high (both since 2026-11-09, "MISSION trigger no longer lost
@@ -181,7 +181,7 @@ def test_rc_pulse_starts_and_stops_mission_only(tmp_path, monkeypatch, airsim_pr
 
 def test_armed_edge_publishes_tracker_trigger(tmp_path, monkeypatch):
     """0x12 STATUS_ARMED rising edge -> /fpv/tracker_trigger ON (tracker start),
-    falling edge -> OFF (tracker + interceptor stop); exactly one frame per
+    falling edge -> OFF (tracker stop). Expect exactly one frame per
     edge, none while the state is held."""
     monkeypatch.setenv("ROS_DOMAIN_ID", str(160 + os.getpid() % 60))
     binary = Path(os.environ.get("APM_BRIDGE_TEST_BINARY",
@@ -257,10 +257,10 @@ def test_armed_edge_publishes_tracker_trigger(tmp_path, monkeypatch):
 # FoV over 1536 px, centre (768, 480).
 FOCAL = 768.0 / math.tan(math.radians(36.0))
 # A gimbal that tracks a target needs the camera intrinsics of the tracker's images - the node
-# derives the target LOS from the box centre in px. They are drone_interceptor's camera.*
-# parameters (width_px / height_px / fov_deg, or the intrinsics matrix); without a valid source
-# the node refuses to start. These are the AirSim camera "0": fx = fy = FOCAL, centre (768, 480),
-# which target_box() assumes. The nodes run without a parameter file here, and the declared
+# derives the target LOS from the box centre in px. Configure camera.width_px and camera.height_px
+# with either camera.fov_deg or camera.intrinsics. The AirSim camera "0" settings give
+# fx = fy = FOCAL and centre (768, 480), which target_box() assumes.
+# The nodes run without a parameter file here, and the declared
 # default leaves the intrinsics unset, so every launch with a tracking gimbal passes CAMERA_ARGS.
 CAMERA_ARGS = ["-p", "camera.width_px:=1536", "-p", "camera.height_px:=960", "-p", "camera.fov_deg:=72.0"]
 
@@ -429,10 +429,11 @@ def test_actual_node_modes_and_bbox_subscription(tmp_path, monkeypatch):
 
 
 def test_tracking_gimbal_needs_valid_camera_intrinsics(tmp_path, monkeypatch):
-    """camera.width_px / height_px / fov_deg / intrinsics are drone_interceptor's parameters and
-    rules (apm_bridge/include/camera_intrinsics.h). For a gimbal that tracks a target exactly one
-    source must be valid: the node refuses to start otherwise, and with both set the intrinsics
-    matrix is used and says so."""
+    """Check that tracking gimbals require valid camera intrinsics at startup.
+
+    When both a valid matrix and field of view are supplied, the bridge logs that it uses the
+    matrix.
+    """
     monkeypatch.setenv("ROS_DOMAIN_ID", str(160 + os.getpid() % 60))
     binary = Path(os.environ.get("APM_BRIDGE_TEST_BINARY",
                   Path(__file__).resolve().parents[3] / "build/apm_bridge/custom_link_bridge_node"))

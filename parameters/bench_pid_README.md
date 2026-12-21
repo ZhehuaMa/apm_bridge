@@ -37,8 +37,10 @@ source install/setup.bash
 
 ## 连接与通道
 
-先按实际串口启动 bridge，例如使用现有 `custom_link.launch.py`；不要启动
-`drone_interceptor`、电机校准或其它控制发布者。节点要求：
+Start the bridge with the correct serial port using `custom_link.launch.py`.
+Keep motor calibration and other control publishers stopped.
+
+节点要求：
 
 - `/mavros/rc/in`、`/mavros/state`、`/mavros/imu/data`、`/fpv/failsafe` 新鲜；
 - `/fpv/cli` 服务可用；不依赖 bridge 的节点名称或参数服务。

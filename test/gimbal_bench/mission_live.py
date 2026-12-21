@@ -63,8 +63,8 @@ def main():
         stdout=open(LOG, "w"), stderr=subprocess.STDOUT)
     conn = server.accept()[0]
     conn.setblocking(False)
-    # the node's camera.* parameters (drone_interceptor's rules): the intrinsics matrix if set,
-    # else (W/2)/tan(fov/2) with the principal point at the image centre
+    # Use the node's camera intrinsics matrix if set. Otherwise compute (W/2)/tan(fov/2)
+    # with the principal point at the image centre.
     camera = yaml.safe_load(open(PARAMS))["custom_link_bridge"]["ros__parameters"]["camera"]
     if camera.get("intrinsics"):
         fx, fy, cx, cy = (camera["intrinsics"][i] for i in (0, 4, 2, 5))
