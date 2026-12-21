@@ -142,8 +142,11 @@ publishing success-shaped gimbal data.
 Serial and AirSim use `gimbalCameraToWorld` for all three models. With FRD
 encoder angles `(roll, pitch, yaw)`, the camera FLU-to-ENU orientation is
 `q_body * q_z(-yaw) * q_x(roll) * q_y(-pitch)`: complete vehicle attitude,
-followed by the yaw-roll-pitch joint chain. Positive vendor pitch is nose-up;
-positive vendor yaw is clockwise. Only the available axes differ:
+followed by the yaw-roll-pitch joint chain. Pitch here is the nose-up-positive
+FRD joint domain; the raw vendor pitch encoder `mtr_angle[0]` is nose-down
+positive (bench, 2026-10-26), so the serial backend negates it into the chain.
+The roll/yaw encoder signs (right-roll / clockwise positive) are model
+predictions, unverified on the single-axis C20S. Only the available axes differ:
 
 | Model | Roll | Pitch | Yaw |
 | --- | --- | --- | --- |
@@ -186,22 +189,38 @@ The serial backend reorders `mtr_angle` from **pitch/roll/yaw** into the joint
 chain; it never mixes absolute `cam_angle` roll/pitch with vehicle heading.
 `cam_angle` remains available to the existing stabilization/protection control
 policies. Vehicle attitude is snapshotted with each valid encoder packet, so
-repeated publications of one timestamp have one pose. Missing, invalid or
-older-than-200-ms vehicle attitude suppresses pose publication for **all models**,
-even when `send_uav_data=false`; that switch only disables the vendor's optional
-onboard fusion input. Samples use the latest received vehicle attitude, not
-hardware-synchronized or interpolated measurements. Angular rates are reordered
-from pitch/roll/yaw and converted FRD-to-FLU as `(roll, -pitch, -yaw)` before
-filtering; absent motors do not imply zero camera gyro rates.
+repeated publications of one timestamp have one pose. The FC attitude and the
+encoder feedback are independent streams, so the FC attitude is time-aligned to
+the encoder packet's epoch before composing: a skew of at most 5 ms is composed
+directly, 5-100 ms is re-epoched by propagating the FC attitude with the
+same-message FC gyro (residual error = gyro bias x skew), and a larger skew - or
+unavailable FC rates - suppresses the pose for that packet (2026-11-09: at the
+old 200-ms gate a 180 deg/s body rate rotated the composed pose by omega*skew,
+which under bank became the j*sin(roll) false azimuth that destabilized the
+2026-11-08 intercept guidance). Publication also stops for **all models** when
+the vehicle attitude or the encoder feedback is missing, invalid or older than
+200 ms, even when `send_uav_data=false`; that switch only disables the vendor's
+optional onboard fusion input. Angular rates are the gimbal's camera-frame gyro
+`cam_rate` (axis order pitch/roll/yaw) reordered into FLU as
+`[+cam_rate[1], +cam_rate[0], -cam_rate[2]]` (bench-verified sign model) before
+EMA filtering; absent motors do not imply zero camera gyro rates.
 
 AirSim derives virtual encoders from the body-relative camera rotation with
-axis-aware yaw-roll-pitch decomposition, then uses the same reconstruction for
-pose publication, control feedback and angular-rate estimation. Pitch crossing
-+/-90 degrees is preserved. At a three-axis roll singularity, equivalent pitch
-and yaw values preserve the rotation, not unique physical encoder readings.
-Legacy Euler slots for every model are derived from the reconstructed
-heading-relative rotation; `getOrientationFLU()` returns that relative
-orientation, whereas the callback publishes the complete ENU orientation.
+axis-aware yaw-roll-pitch decomposition - for the control chain only (joint
+targets, trajectory seeding, roll-protection input). The published orientation,
+the legacy Euler slots and the finite-differenced angular rates come from the
+simulator's MEASURED camera attitude (`simGetCameraInfo`): the best available
+truth of where the camera actually points. Since 2026-11-09 (c96e375) the
+measured pose is not projected onto the actuable-joint manifold before
+publication - off-manifold roll/yaw components would be absorbed into the
+extracted pitch (~2x angular exaggeration of camera error at |roll| > 60 deg,
+2026-11-08 intercept runs). Pitch crossing +/-90 degrees is preserved. At a
+three-axis roll singularity, equivalent pitch and yaw values preserve the
+rotation, not unique physical encoder readings. Legacy Euler slots are
+heading-relative in both backends - the serial backend derives them from the
+reconstructed pose, the AirSim backend from the measured one - and
+`getOrientationFLU()` (serial backend) returns that relative orientation,
+whereas the callback publishes the complete ENU orientation.
 
 `gimbal_interface_test` checks all three models using serial PTYs and AirSim RPC
 simulation against independent rotation-matrix ground truth: mixed vehicle and
